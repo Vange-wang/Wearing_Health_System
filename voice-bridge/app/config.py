@@ -201,7 +201,21 @@ class Config:
             self._read_key(self.health_wechat_chat_id_env) or ""
         )
         self.health_wechat_daily_limit = int(health.get("wechat_daily_limit", 5))
-        self.health_wechat_push_enabled = bool(health.get("wechat_push_enabled", True))
+        push_enabled = health.get("wechat_push_enabled", True)
+        if type(push_enabled) is not bool:
+            raise ConfigError("health.wechat_push_enabled must be boolean")
+        # An explicitly empty environment value is invalid, not a fallback.
+        local_push_enabled = (
+            os.environ["WECHAT_PUSH_ENABLED"]
+            if "WECHAT_PUSH_ENABLED" in os.environ
+            else self._read_key("WECHAT_PUSH_ENABLED")
+        )
+        if local_push_enabled is not None:
+            normalized = local_push_enabled.strip().lower()
+            if normalized not in {"true", "false", "1", "0"}:
+                raise ConfigError("WECHAT_PUSH_ENABLED must be true, false, 1 or 0")
+            push_enabled = normalized in {"true", "1"}
+        self.health_wechat_push_enabled = push_enabled
         if self.health_wechat_push_enabled and not self.health_wechat_chat_id:
             raise ConfigError(
                 f"{self.health_wechat_chat_id_env} is required when WeChat push is enabled"

@@ -26,16 +26,19 @@ HERMES_EXE = r"D:\miniconda\Scripts\hermes.exe"
 PUSH_TIMEOUT_S = 30
 RETRY_BASE_SECONDS = 30
 RETRY_MAX_SECONDS = 3600
-PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy"})
+PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 
 
 def _direct_connection_env() -> dict[str, str]:
     """Return a child environment that cannot route iLink through a proxy."""
-    return {
+    direct_env = {
         key: value
         for key, value in os.environ.items()
         if key.lower() not in PROXY_ENV_KEYS
     }
+    # trust_env clients can otherwise fall back to Windows system proxy settings.
+    direct_env["NO_PROXY"] = "*"
+    return direct_env
 
 
 @dataclass(frozen=True)
@@ -139,7 +142,7 @@ class WechatAlertPusher:
 
     def send(self, hr: float | None, spo2: float | None) -> SendResult:
         if not self.enabled:
-            return SendResult(True, "disabled", "channel_disabled")
+            return SendResult(False, "disabled", "channel_disabled")
         message = self._build_message(hr, spo2)
         with self._lock:
             self._rollover_locked()
@@ -180,9 +183,12 @@ def process_wechat_outbox_once(
     """Process every currently due WeChat channel once; return attempted count."""
     attempted = 0
     for event in outbox.pending_wechat():
-        attempted += 1
         snapshot = event.get("snapshot", {})
         result = pusher.send(snapshot.get("hr"), snapshot.get("spo2"))
+        if result.category == "disabled":
+            outbox.mark_wechat_skipped(event["id"])
+            continue
+        attempted += 1
         if result.success:
             outbox.mark_wechat_success(event["id"])
             continue

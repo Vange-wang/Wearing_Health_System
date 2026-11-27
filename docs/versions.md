@@ -1,6 +1,6 @@
 # 运行版、阶段回退和实验候选
 
-更新于 2026-11-17。main 发布当前保留运行版源码。电脑服务来自 `64bc1b994f0a7ee1dd1e2139800acf0e25c4eb23` 的 voice-bridge，BOX3 工程来自同提交的 recovery/box3/2026-11-10-running/firmware，发布至 Code文档/固件/box3_voice_agent。原始文件内容保持一致，README 单独更新。
+更新于 2026-11-27。main 的电脑服务在 `64bc1b994f0a7ee1dd1e2139800acf0e25c4eb23` 基线上增加健康微信状态修复与本机开关；[验证及投递限制](../Code文档/测试报告/2026-11-27-健康微信推送诊断与修复.md)。BOX3 工程仍来自该基线的 recovery/box3/2026-11-10-running/firmware，发布至 Code文档/固件/box3_voice_agent。
 
 | 阶段 | 源码入口 | 状态 |
 |---|---|---|
@@ -11,6 +11,7 @@
 | 11月10日搜索动画 | [box3-before-search-label-20261110](https://github.com/Vange-wang/Wearing_Health_System/tree/box3-before-search-label-20261110) | 加文字之前 |
 | 11月10日动画与提示文字 | [box3-before-mic-boot-20261110](https://github.com/Vange-wang/Wearing_Health_System/tree/box3-before-mic-boot-20261110) | 本次main源码基线 |
 | 11月17日同步前main | [github-main-before-runtime-sync-20261117](https://github.com/Vange-wang/Wearing_Health_System/tree/github-main-before-runtime-sync-20261117) | 同步前默认分支 |
+| 11月27日健康微信状态修复 | [wechat-state-fix-20261127](https://github.com/Vange-wang/Wearing_Health_System/tree/wechat-state-fix-20261127) | 本机已启用；腾讯实际投递仍拒绝，见验证报告 |
 
 ## 单独保留的候选
 

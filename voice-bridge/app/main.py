@@ -280,6 +280,12 @@ async def startup():
         state_file=str(Path(__file__).resolve().parent.parent / "logs" / "wechat_push_state.json"),
         enabled=cfg.health_wechat_push_enabled,
     )
+    logger.info(
+        "微信告警通道 enabled=%s recipient_configured=%s daily_limit=%d",
+        wechat_pusher.enabled,
+        bool(cfg.health_wechat_chat_id),
+        cfg.health_wechat_daily_limit,
+    )
     def _queue_health_alert(event: dict) -> None:
         alert_outbox.create_event(
             hr=event.get("hr"),

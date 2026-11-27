@@ -248,8 +248,30 @@ class AlertOutbox:
                 return False
             if event["wechat"].get("status") == "succeeded":
                 return True
+            if event["wechat"].get("status") != "pending":
+                return False
             event["wechat"]["status"] = "succeeded"
             event["wechat"]["succeeded_at"] = now
+            event["wechat"]["last_error"] = None
+            event["updated_at"] = now
+            self._save_locked()
+            return True
+
+    def mark_wechat_skipped(self, event_id: str) -> bool:
+        """Record a disabled channel without claiming delivery or scheduling retry."""
+        now = self._time()
+        with self._lock:
+            event = self._find_locked(event_id)
+            if event is None:
+                return False
+            if event["wechat"].get("status") == "skipped":
+                return True
+            if event["wechat"].get("status") != "pending":
+                return False
+            event["wechat"]["status"] = "skipped"
+            event["wechat"]["skip_reason"] = "disabled"
+            event["wechat"]["skipped_at"] = now
+            event["wechat"]["next_retry_at"] = None
             event["wechat"]["last_error"] = None
             event["updated_at"] = now
             self._save_locked()
@@ -264,7 +286,7 @@ class AlertOutbox:
         ) or "send_error"
         with self._lock:
             event = self._find_locked(event_id)
-            if event is None:
+            if event is None or event["wechat"].get("status") != "pending":
                 return False
             event["wechat"]["status"] = "pending"
             event["wechat"]["attempts"] = int(event["wechat"].get("attempts", 0)) + 1

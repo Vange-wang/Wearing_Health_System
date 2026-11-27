@@ -191,6 +191,8 @@ def test_duplicate_device_token_header_is_rejected():
 def test_config_reads_device_token_and_observe_override_from_environment(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("app.config.BASE_DIR", tmp_path)
+    monkeypatch.setenv("WECHAT_PUSH_ENABLED", "false")
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "device_auth:\n"
@@ -208,6 +210,8 @@ def test_config_reads_device_token_and_observe_override_from_environment(
 
 
 def test_config_rejects_unknown_device_auth_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.config.BASE_DIR", tmp_path)
+    monkeypatch.setenv("WECHAT_PUSH_ENABLED", "false")
     config_path = tmp_path / "config.yaml"
     config_path.write_text("device_auth:\n  mode: required\n", encoding="utf-8")
     monkeypatch.setenv("DEVICE_AUTH_MODE", "disabled")
@@ -219,6 +223,9 @@ def test_config_rejects_unknown_device_auth_mode(tmp_path, monkeypatch):
 def test_wechat_chat_id_comes_from_local_environment_not_tracked_yaml(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("app.config.BASE_DIR", tmp_path)
+    monkeypatch.delenv("WECHAT_PUSH_ENABLED", raising=False)
+    monkeypatch.delenv("DEVICE_AUTH_MODE", raising=False)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "health:\n"
@@ -231,17 +238,19 @@ def test_wechat_chat_id_comes_from_local_environment_not_tracked_yaml(
     config = Config(config_path)
 
     assert config.health_wechat_chat_id == "local-chat-id"
+    assert config.health_wechat_push_enabled is True
 
 
 def test_config_rejects_enabled_wechat_push_without_local_recipient(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("app.config.BASE_DIR", tmp_path)
+    for name in ("WECHAT_PUSH_ENABLED", "WECHAT_CHAT_ID", "DEVICE_AUTH_MODE"):
+        monkeypatch.delenv(name, raising=False)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "health:\n  wechat_push_enabled: true\n", encoding="utf-8"
     )
-    monkeypatch.setattr(Config, "_read_key", lambda self, name: None)
-
     with pytest.raises(ConfigError, match="WECHAT_CHAT_ID"):
         Config(config_path)
 
