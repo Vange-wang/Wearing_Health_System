@@ -90,6 +90,7 @@ class DiscoveryService:
         self.responder=responder;self.factory=socket_factory;self.socket=None;self.thread=None
         self.stop_event=threading.Event();self.lifecycle_lock=threading.Lock();self.state='STOPPED'
     def poll_once(self):
+        authenticated = False
         for _ in range(4):
             try:packet,source=self.socket.recvfrom(83)
             except BlockingIOError:break
@@ -100,39 +101,74 @@ class DiscoveryService:
                 raise
             response=self.responder.reply(packet,source)
             if response is not None:
+                authenticated = True
                 try:
                     sent=self.socket.sendto(response,source)
                     self.responder.count('send_ok' if sent==len(response) else 'send_error')
                 except OSError:self.responder.count('send_error')  # not listener death or BOX proof
+        return authenticated
     def start(self):
         with self.lifecycle_lock:
-            if self.thread is not None:return
-            try:sock=self.factory(socket.AF_INET,socket.SOCK_DGRAM)
-            except OSError:self.state='SOCKET_CREATE_FAILED';return
-            try:
-                sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-                sock.bind(('0.0.0.0',UDP_PORT));sock.setblocking(False)
-            except OSError:
-                self.state='BIND_FAILED'
-                sock.close();return
-            self.socket=sock;self.stop_event.clear();self.state='LISTENING'
+            if self.thread is not None and self.thread.is_alive():return
+            if not self._close_socket():return
+            self.thread=None;self.stop_event.clear();self.state='STARTING'
             try:
                 self.thread=threading.Thread(target=self._run,name='paired-discovery',daemon=True);self.thread.start()
             except RuntimeError:
-                self.socket=None;self.thread=None;self.state='THREAD_FAILED';sock.close()
-    def _run(self):
+                self.thread=None;self.state='THREAD_FAILED'
+    def _close_socket(self):
+        if self.socket is not None:
+            try:self.socket.close()
+            except OSError:
+                self.state='CLOSE_FAILED';return False
+            self.socket=None
+        return True
+    def _open_socket(self):
+        try:sock=self.factory(socket.AF_INET,socket.SOCK_DGRAM)
+        except OSError:
+            self.state='SOCKET_CREATE_FAILED';return False
+        self.socket=sock  # the single worker owns cleanup, including late stop
         try:
-            while not self.stop_event.wait(.1):
-                self.responder.refresh_interface()
-                self.poll_once()
-        except OSError:self.state='SOCKET_FAILED'
+            if self.stop_event.is_set():return False
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+            sock.bind(('0.0.0.0',UDP_PORT));sock.setblocking(False)
+        except OSError:
+            self.state='BIND_FAILED';self._close_socket();return False
+        if self.stop_event.is_set():return False
+        self.state='LISTENING';return True
+    def _run(self):
+        failures=0
+        try:
+            while not self.stop_event.is_set():
+                if self.socket is None:
+                    if failures and self.stop_event.wait((1,2,5)[min(failures-1,2)]):break
+                    if not self._open_socket():
+                        if self.state=='CLOSE_FAILED':break
+                        failures+=1;continue
+                if self.stop_event.wait(.1):break
+                try:
+                    self.responder.refresh_interface()
+                    if self.poll_once():failures=0
+                except OSError:
+                    self.state='SOCKET_FAILED'
+                    if not self._close_socket():break
+                    failures+=1
+        except Exception:
+            # Non-network programming/identity failures are not retry loops.
+            self.state='WORKER_FAILED'
         finally:
-            self.socket.close();self.socket=None
+            closed=self._close_socket()
+            if closed and self.stop_event.is_set():self.state='STOPPED'
     def close(self):
+        self.stop_event.set()  # interrupts retry wait before waiting for owner
         with self.lifecycle_lock:
             self.stop_event.set()
             if self.thread is not None:
                 self.thread.join(1)
                 if self.thread.is_alive():self.state='STOP_PENDING';return
-            self.thread=None;self.state='STOPPED'
-    def status(self):return dict(listener=self.state,**self.responder.status())
+            self.thread=None
+            if self._close_socket():self.state='STOPPED'
+    def status(self):
+        state=self.state
+        if self.stop_event.is_set() and self.thread is not None and self.thread.is_alive():state='STOP_PENDING'
+        return dict(listener=state,**self.responder.status())

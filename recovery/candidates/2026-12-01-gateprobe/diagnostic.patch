@@ -1,0 +1,228 @@
+--- baseline/voice_agent.c
++++ diagnostic/voice_agent.c
+@@ -66,6 +66,7 @@
+ #include "public_pcm_feed.h"
+ #endif
+ #include "wav_stream.h"
++#include "gate_probe.inc"
+ 
+ static const char *TAG = "voice_agent";
+ 
+@@ -1583,6 +1584,7 @@
+     prepare_wake_capture_if_ready();
+     if (wake_engine_ack_completion_pending(generation) &&
+         wake_engine_ack_complete(generation)) {
++        gate_probe_arm(generation);
+         if (wake_engine_state() == WAKE_ENGINE_STATE_WAIT_SPEECH)
+             listening_visual_request(true, generation);
+         notify_talk_task();
+@@ -1614,6 +1616,7 @@
+         return;
+     }
+     if (wake_engine_ack_complete(generation)) {
++        gate_probe_arm(generation);
+         ESP_LOGW(TAG,
+                  "wake:ack_task_unavailable generation=%u fallback=wait_speech",
+                  (unsigned)generation);
+@@ -1778,6 +1781,8 @@
+                 s_capture_stereo, frames, s_capture_mono,
+                 sizeof(s_capture_mono) / sizeof(s_capture_mono[0]));
+         }
++        const bool gate_probe_aligned = !duplex_capture && !key_capture &&
++            s_wake_frame_count == 0 && frames == WAKE_ENGINE_FRAME_SAMPLES;
+         v2_tail_observe(s_capture_stereo,s_capture_mono,frames);
+         uint32_t generation = audio_session_capture_generation();
+         if (wake_engine_trigger_mode() == WAKE_ENGINE_MODE_KEY &&
+@@ -1793,6 +1798,9 @@
+                     continue;
+                 }
+                 VD_SET(frame_tick,xTaskGetTickCount());
++                gate_probe_observe(s_wake_frame, s_capture_packed,
++                    s_mic_layout.mic1, s_mic_layout.mic2, gate_probe_aligned,
++                    duplex_audio_probe_vad());
+                 wake_engine_frame_route_t route = wake_engine_process_frame(
+                     s_wake_frame, WAKE_ENGINE_FRAME_SAMPLES);
+                 s_wake_frame_count = 0;
+@@ -2360,6 +2368,9 @@
+ static uint32_t dns_network_generation(void) { return __atomic_load_n(&s_dns_net_generation,__ATOMIC_RELAXED); }
+ void voice_dns_net_snapshot(void)
+ {
++    const wake_engine_state_t probe_state = wake_engine_state();
++    if (!s_v2_output_active && (probe_state == WAKE_ENGINE_STATE_IDLE ||
++        probe_state == WAKE_ENGINE_STATE_WAIT_SPEECH)) gate_probe_dump();
+     wifi_ap_record_t ap={0};
+     esp_err_t ap_rc=esp_wifi_sta_get_ap_info(&ap);
+     esp_netif_t *netif=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+@@ -2510,6 +2521,7 @@
+         ESP_LOGE(TAG,"v2:runtime_init_failed");
+         return;
+     }
++    gate_probe_init();
+     /* NimBLE 先保留内部内存；后台上传栈已放入 PSRAM，再创建语音关键任务。 */
+     ESP_LOGI(TAG, "before voice tasks: internal_free=%u largest=%u",
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+--- baseline/duplex_audio.c
++++ diagnostic/duplex_audio.c
+@@ -174,6 +174,10 @@
+ #endif
+ }
+ 
++/* Only capture task reads/writes this diagnostic evidence. 0 means unavailable. */
++static unsigned s_probe_vad;
++unsigned duplex_audio_probe_vad(void) { return s_probe_vad; }
++
+ static void update_noise_floor(const int16_t *samples, size_t sample_count)
+ {
+     size_t offset = 0U;
+@@ -183,7 +187,9 @@
+         return;
+     }
+     while (sample_count - offset >= DUPLEX_AUDIO_VAD_FRAME_SAMPLES) {
+-        if (run_vad(samples + offset)) {
++        const bool speech = run_vad(samples + offset);
++        s_probe_vad = speech ? 2U : 1U;
++        if (speech) {
+             offset += DUPLEX_AUDIO_VAD_FRAME_SAMPLES;
+             continue;
+         }
+@@ -567,6 +573,7 @@
+ size_t duplex_audio_process_capture_mic_ref(const int16_t *samples, size_t frames,
+                                            int16_t *output, size_t capacity)
+ {
++    s_probe_vad = 0U;
+     return process_capture(samples, frames, output, capacity, true);
+ }
+ 
+--- baseline/duplex_audio.h
++++ diagnostic/duplex_audio.h
+@@ -48,6 +48,7 @@
+                                            size_t frame_count,
+                                            int16_t *output,
+                                            size_t output_capacity);
++unsigned duplex_audio_probe_vad(void);
+ bool duplex_audio_take_near_speech(uint32_t *generation);
+ bool duplex_audio_take_barge_in(uint32_t *generation);
+ void duplex_audio_capture_gap(void);
+--- /dev/null
++++ diagnostic/gate_probe.inc
+@@ -0,0 +1,120 @@
++/* Diagnostic only: immutable numeric records; never retains PCM. */
++#define GATE_PROBE_CAPACITY 1200U
++#define GATE_PROBE_DURATION_MS 12000U
++typedef struct {
++    uint32_t ms, mono_power, left_power, right_power;
++    uint16_t peak, cost_us;
++    uint8_t flags, state;
++} gate_probe_record_t;
++static gate_probe_record_t *gate_probe_records;
++static unsigned gate_probe_phase, gate_probe_count, gate_probe_read;
++static bool gate_probe_empty_reported;
++static uint32_t gate_probe_start_ms, gate_probe_generation;
++
++static void gate_probe_init(void)
++{
++    const size_t bytes = GATE_PROBE_CAPACITY * sizeof(*gate_probe_records);
++    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >= bytes + 512U * 1024U)
++        gate_probe_records = heap_caps_calloc(GATE_PROBE_CAPACITY,
++            sizeof(*gate_probe_records), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    ESP_LOGI("gate_probe", "available=%u capacity=%u bytes=%u duration_ms=%u threshold=500 consecutive=10",
++        (unsigned)(gate_probe_records != NULL), GATE_PROBE_CAPACITY,
++        (unsigned)(GATE_PROBE_CAPACITY * sizeof(*gate_probe_records)), GATE_PROBE_DURATION_MS);
++}
++
++static void gate_probe_arm(uint32_t generation)
++{
++    unsigned expected = 0;
++    if (!gate_probe_records || !generation ||
++        !__atomic_compare_exchange_n(&gate_probe_phase, &expected, 3U, false,
++            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
++    gate_probe_start_ms = (uint32_t)(esp_timer_get_time() / 1000);
++    gate_probe_generation = generation;
++    __atomic_store_n(&gate_probe_phase, 1U, __ATOMIC_RELEASE);
++}
++
++static void gate_probe_observe(const int16_t *pcm, const uint8_t *packed,
++    unsigned mic1, unsigned mic2, bool aligned, unsigned vad)
++{
++    if (__atomic_load_n(&gate_probe_phase, __ATOMIC_ACQUIRE) != 1U) return;
++    const int64_t started = esp_timer_get_time();
++    const uint32_t now = (uint32_t)(started / 1000);
++    const unsigned n = __atomic_load_n(&gate_probe_count, __ATOMIC_RELAXED);
++    if ((uint32_t)(now - gate_probe_start_ms) >= GATE_PROBE_DURATION_MS ||
++        n >= GATE_PROBE_CAPACITY) {
++        __atomic_store_n(&gate_probe_phase, 2U, __ATOMIC_RELEASE);
++        return;
++    }
++    uint64_t energy = 0, left = 0, right = 0;
++    uint16_t peak = 0;
++    for (size_t i = 0; i < WAKE_ENGINE_FRAME_SAMPLES; ++i) {
++        const int32_t v = pcm[i];
++        const unsigned magnitude = v < 0 ? (unsigned)-v : (unsigned)v;
++        energy += (uint64_t)(v * v);
++        if (magnitude > peak) peak = magnitude;
++        if (aligned) {
++            const uint8_t *l = packed + i * 8U + mic1 * 2U;
++            const uint8_t *r = packed + i * 8U + mic2 * 2U;
++            const int32_t lv = (int16_t)((uint16_t)l[0] | ((uint16_t)l[1] << 8));
++            const int32_t rv = (int16_t)((uint16_t)r[0] | ((uint16_t)r[1] << 8));
++            left += (uint64_t)(lv * lv);
++            right += (uint64_t)(rv * rv);
++        }
++    }
++    gate_probe_record_t *p = &gate_probe_records[n];
++    p->ms = now;
++    p->mono_power = (uint32_t)(energy / WAKE_ENGINE_FRAME_SAMPLES);
++    p->left_power = (uint32_t)(left / WAKE_ENGINE_FRAME_SAMPLES);
++    p->right_power = (uint32_t)(right / WAKE_ENGINE_FRAME_SAMPLES);
++    p->peak = peak;
++    p->flags = (energy >= (uint64_t)500U * 500U * WAKE_ENGINE_FRAME_SAMPLES ? 1U : 0U) |
++        (aligned ? 2U : 0U) | (aligned && vad ? 4U : 0U) |
++        (aligned && vad == 2U ? 8U : 0U);
++    p->state = (uint8_t)wake_engine_state();
++    const int64_t cost = esp_timer_get_time() - started;
++    p->cost_us = cost > UINT16_MAX ? UINT16_MAX : (uint16_t)cost;
++    __atomic_store_n(&gate_probe_count, n + 1U, __ATOMIC_RELEASE);
++}
++
++/* Existing low-priority heartbeat only. Immutable records are safe to read
++ * even if the producer was preempted before publishing its final count. */
++static void gate_probe_dump(void)
++{
++    unsigned phase = __atomic_load_n(&gate_probe_phase, __ATOMIC_ACQUIRE);
++    if (phase == 1U && (uint32_t)((uint32_t)(esp_timer_get_time() / 1000) -
++        gate_probe_start_ms) >= GATE_PROBE_DURATION_MS) {
++        __atomic_store_n(&gate_probe_phase, 2U, __ATOMIC_RELEASE);
++        phase = 2U;
++    }
++    if (phase != 2U) return;
++    unsigned end = __atomic_load_n(&gate_probe_count, __ATOMIC_ACQUIRE);
++    if (end == gate_probe_read) {
++        if (!end && !gate_probe_empty_reported) {
++            ESP_LOGI("gate_probe", "generation=%lu start_ms=%lu total=0 capacity=%u frozen=1",
++                (unsigned long)gate_probe_generation, (unsigned long)gate_probe_start_ms,
++                GATE_PROBE_CAPACITY);
++            gate_probe_empty_reported = true;
++        }
++        return;
++    }
++    ESP_LOGI("gate_probe", "generation=%lu start_ms=%lu total=%u capacity=%u frozen=1",
++        (unsigned long)gate_probe_generation, (unsigned long)gate_probe_start_ms,
++        end, GATE_PROBE_CAPACITY);
++    if (end - gate_probe_read > 128U) end = gate_probe_read + 128U;
++    while (gate_probe_read < end) {
++        const unsigned first = gate_probe_read;
++        char values[4 * 44 + 1] = {0};
++        while (gate_probe_read < end && gate_probe_read - first < 4U) {
++            const gate_probe_record_t *p = &gate_probe_records[gate_probe_read];
++            snprintf(values + (gate_probe_read - first) * 44U, 45,
++                "%08lx%08lx%08lx%08lx%04x%02x%02x%04x",
++                (unsigned long)p->ms, (unsigned long)p->mono_power,
++                (unsigned long)p->left_power, (unsigned long)p->right_power,
++                (unsigned)p->peak, (unsigned)p->flags, (unsigned)p->state,
++                (unsigned)p->cost_us);
++            ++gate_probe_read;
++        }
++        ESP_LOGI("gate_probe", "first=%u count=%u values=%s", first,
++            gate_probe_read - first, values);
++    }
++}

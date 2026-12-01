@@ -10,8 +10,26 @@ logger = logging.getLogger("voice-control.mdns")
 
 
 def advertise(paths, stop):
-    from zeroconf import Zeroconf, ServiceInfo
+    import zeroconf
+    Zeroconf, ServiceInfo = zeroconf.Zeroconf, zeroconf.ServiceInfo
+    recoverable = (OSError,)
+    not_running = getattr(zeroconf, 'NotRunningException', None)
+    if isinstance(not_running, type) and issubclass(not_running, Exception):
+        recoverable += (not_running,)
     zc = info = old_address = None
+    def retire():
+        nonlocal zc, info, old_address
+        old, published = zc, info
+        zc = info = old_address = None
+        if old is not None:
+            try:
+                if published is not None:
+                    try: old.unregister_service(published)
+                    except recoverable:
+                        logger.warning('mdns transient failure stage=unregister')
+            finally:
+                # A failed close escapes: never publish a second live owner.
+                old.close()
     try:
         while not stop.is_set():
             try:
@@ -30,21 +48,20 @@ def advertise(paths, stop):
                 continue
             except (OSError,ValueError):address=None
             if address != old_address:
-                if zc is not None:
-                    try:
-                        if info is not None:zc.unregister_service(info)
-                    finally:zc.close()
-                    zc=info=None
-                old_address=None
+                retire()
                 if address:
-                    zc=Zeroconf(interfaces=[address])
-                    info=ServiceInfo("_voicebridge._tcp.local.","voicebridge._voicebridge._tcp.local.",
-                                     addresses=[socket.inet_aton(address)],port=8710,server="voicebridge.local.",
-                                     properties={b"app":b"voice-bridge"})
-                    zc.register_service(info);old_address=address
+                    try:
+                        zc=Zeroconf(interfaces=[address])
+                        if stop.is_set(): break
+                        info=ServiceInfo("_voicebridge._tcp.local.","voicebridge._voicebridge._tcp.local.",
+                                         addresses=[socket.inet_aton(address)],port=8710,server="voicebridge.local.",
+                                         properties={b"app":b"voice-bridge"})
+                        if stop.is_set(): break
+                        zc.register_service(info)
+                        if not stop.is_set(): old_address=address
+                    except recoverable as error:
+                        logger.warning('mdns transient failure stage=publish category=%s', type(error).__name__)
+                        retire()
             stop.wait(5)  # original mDNS network-change cadence; no voice dependency
     finally:
-        if zc is not None:
-            try:
-                if info is not None:zc.unregister_service(info)
-            finally:zc.close()
+        retire()
