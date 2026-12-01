@@ -1,0 +1,408 @@
+--- baseline/voice_agent.c
++++ candidate/voice_agent.c
+@@ -170,6 +170,7 @@
+ #define WIFI_BIT_DISCONNECTED  BIT0
+ #define WIFI_BIT_CONNECTED     BIT1
+ #define WIFI_BIT_NATIVE_DIAG   BIT2
++#include "wifi_recovery_adapter.inc"
+ 
+ static volatile bool s_mdns_inited = false;
+ static uint32_t s_mdns_need_reset; /* Atomic disconnect generation, zero means consumed. */
+@@ -179,11 +180,14 @@
+     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+         ESP_LOGI(TAG, "STA start");
+     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
++        recovery_event(WG_CONNECTED);
+         ESP_LOGI(TAG, "STA connected");
+     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
++        bool controlled=recovery_event_begin(WG_DISCONNECTED);
+         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
++        controlled=controlled && d->reason==WIFI_REASON_ASSOC_LEAVE;
+         ++s_dns_disconnect_count; s_dns_last_reason=d->reason;
+-        s_wifi_reconnect_fail++;
++        if(!controlled)s_wifi_reconnect_fail++;
+         s_wifi_up = false;   /* 需求1：WiFi 掉线，状态任务据此切 emoji */
+         ESP_LOGW(TAG, "STA disconnected reason=%d (第 %d 次)", d->reason, s_wifi_reconnect_fail);
+         if (s_wifi_reconnect_fail >= WIFI_RECONNECT_FAIL_MAX) {
+@@ -199,8 +203,10 @@
+         __atomic_store_n(&s_mdns_need_reset, reset_generation ? reset_generation : UINT32_MAX, __ATOMIC_RELEASE);
+         ESP_LOGI(TAG,"dnsnet:state generation=%lu connected=0 reason=%u",(unsigned long)reset_generation,(unsigned)d->reason);
+         /* 不在此直接 connect（扫描会阻塞事件循环），通知 wifi_task 重新扫描切换 */
++        recovery_event_end();
+         xEventGroupSetBits(s_wifi_events, WIFI_BIT_DISCONNECTED);
+     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
++        recovery_event_begin(WG_GOT_IP);
+         s_wifi_reconnect_fail = 0;   /* 拿到 IP 视为连接恢复，清零计数 */
+         s_wifi_up = true;            /* 需求1：WiFi 可用 */
+         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+@@ -208,6 +214,7 @@
+         uint32_t connected_generation=__atomic_add_fetch(&s_dns_net_generation,1,__ATOMIC_RELAXED);
+         service_origin_network(connected_generation,true);s_origin_cancel_requested=true;origin_notify_background();
+         ESP_LOGI(TAG,"dnsnet:state generation=%lu connected=1 reason=0",(unsigned long)connected_generation);
++        recovery_event_end(); /* origin/flag published; mDNS cannot delay discovery */
+         if (!s_mdns_inited) {
+             /* mDNS 客户端初始化：让 esp_http_client 能解析 voicebridge.local（配合 LWIP_DNS_SUPPORT_MDNS_QUERIES） */
+             esp_err_t dns_mdns_rc=mdns_init();
+@@ -218,11 +225,17 @@
+             }
+         }
+         xEventGroupSetBits(s_wifi_events, WIFI_BIT_CONNECTED);
++    } else if(base==IP_EVENT && id==IP_EVENT_STA_LOST_IP){
++        recovery_event_begin(WG_LOST_IP);
++        s_wifi_up=false;
++        uint32_t generation=__atomic_add_fetch(&s_dns_net_generation,1,__ATOMIC_RELAXED);
++        service_origin_network(generation,false);s_origin_cancel_requested=true;origin_notify_background();
++        recovery_event_end();
+     }
+ }
+ 
+ /* 扫描匹配：选 prio 最小（最高优先），同 prio 取 RSSI 最强；设置 STA 配置并 connect */
+-static void wifi_scan_and_connect(void)
++static void wifi_scan_and_connect_impl(uint32_t scan_ticket)
+ {
+     wifi_credential_t creds[MAX_WIFI_CREDS] = { 0 };
+     size_t cred_count = 0;
+@@ -238,6 +251,7 @@
+         .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+         .scan_time = { .active = { .min = 100, .max = 300 } },
+     };
++    if(!recovery_ticket(WG_SCANNING,scan_ticket))return;
+     if (esp_wifi_scan_start(&scan_cfg, true) != ESP_OK) {
+         ESP_LOGW(TAG, "WiFi 扫描失败");
+         return;
+@@ -297,10 +311,28 @@
+     wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+     wc.sta.pmf_cfg.capable = true;                    /* PMF 可选（802.11w） */
+     wc.sta.pmf_cfg.required = false;
+-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+-    ESP_ERROR_CHECK(esp_wifi_connect());
++    uint32_t token=recovery_begin_connect(scan_ticket);
++    if(!token){free(aps);return;}
++    esp_err_t rc=esp_wifi_set_config(WIFI_IF_STA,&wc);
++    if(rc!=ESP_OK){
++        ESP_LOGW(TAG,"wifi_recovery:config rc=%ld",(long)rc);
++        recovery_connect_failed(token);free(aps);return;
++    }
++    if(!recovery_ticket(WG_CONNECTING,token)){free(aps);return;}
++    rc=esp_wifi_connect();
++    if(rc!=ESP_OK){
++        ESP_LOGW(TAG,"wifi_recovery:connect rc=%ld",(long)rc);
++        recovery_connect_failed(token);
++    }
+     free(aps);
+ }
++static void wifi_scan_and_connect(void)
++{
++    uint32_t token=recovery_begin_scan();if(!token)return;
++    wifi_scan_and_connect_impl(token);
++    recovery_scan_failed(token); /* no-op after connect or any newer event */
++}
++
+ 
+ /* WiFi 管理任务：首次扫描连接 + 断开后持续重试扫描直到重连（带指数退避）。
+  * 修复：断开后扫描失败（如热点广播尚未恢复、无匹配凭据）时，原实现只扫一次就
+@@ -382,43 +414,48 @@
+ 
+ static void wifi_task(void *arg)
+ {
++    int retry=0;
+     while (1) {
+-        int retry = 0;
+-        while (!s_wifi_up) {
+-            native_mdns_diag_poll(false);
+-            if (s_native_search) {
+-                /* Async query auto-expires; keep mdns alive until ownership is released. */
+-                vTaskDelay(pdMS_TO_TICKS(50));
+-                continue;
++        if(recovery_event_pending()){(void)recovery_wait(50);continue;}
++        native_mdns_diag_poll(false);
++        wifi_guard_t state;
++        if(!recovery_snapshot(&state)){(void)recovery_wait(50);continue;}
++        enum wifi_guard_action action=wifi_guard_action(&state,recovery_now());
++        if(action==WG_DISCOVER){
++            retry=0;
++            service_discovery_poll(__atomic_load_n(&s_dns_net_generation,__ATOMIC_RELAXED),s_wifi_up);
++            uint32_t wait=service_discovery_wait_ms();
++            EventBits_t events=recovery_wait(s_native_search && wait>50?50:wait);
++            native_mdns_diag_poll((events&WIFI_BIT_NATIVE_DIAG)!=0);
++        }else if(action==WG_SCAN){
++            if(s_native_search){(void)recovery_wait(50);continue;}
++            if(!mdns_reset_before_reconnect())continue;
++            if(retry>0){
++                int shift=retry<6?retry-1:5;
++                uint32_t backoff=1000U<<shift;if(backoff>30000)backoff=30000;
++                EventBits_t events=recovery_wait(backoff);
++                if(events&(WIFI_BIT_CONNECTED|WIFI_BIT_DISCONNECTED|WIFI_BIT_PROGRESS))continue;
+             }
+-            /* 断开后 mDNS 状态失效，重连前在任务上下文释放（不阻塞事件循环） */
+-            if (!mdns_reset_before_reconnect()) continue;
+-            /* 指数退避：首次立即扫，之后 1s/2s/4s/... 封顶 30s */
+-            if (retry > 0) {
+-                int shift = retry < 6 ? (retry - 1) : 5;
+-                int backoff = 1000 << shift;
+-                if (backoff > 30000) {
+-                    backoff = 30000;
+-                }
+-                ESP_LOGI(TAG, "重连扫描（第 %d 次，退避 %d ms）", retry, backoff);
+-                vTaskDelay(pdMS_TO_TICKS(backoff));
+-            } else {
+-                ESP_LOGI(TAG, "重连扫描（首次/立即）");
++            /* A GOT_IP during backoff cancels the scan, even without an event bit. */
++            if(!recovery_snapshot(&state))continue;
++            if(wifi_guard_action(&state,recovery_now())!=WG_SCAN)continue;
++            wifi_scan_and_connect();
++            if(retry<6)retry++;
++        }else if(action==WG_DISCONNECT){
++            uint32_t token=recovery_begin_disconnect();
++            if(token)recovery_request_disconnect(token);
++        }else if(action==WG_VERIFY){
++            wifi_ap_record_t ap={0};esp_err_t rc=esp_wifi_sta_get_ap_info(&ap);
++            if(rc==ESP_ERR_WIFI_NOT_CONNECT){
++                (void)recovery_probe(state.epoch,0);
++                /* Keep attribution for the possibly queued DISCONNECTED. */
++            }else if(recovery_probe(state.epoch,rc==ESP_OK?1:-1)){
++                recovery_request_disconnect(state.epoch);
+             }
+-            wifi_scan_and_connect();
+-            /* 等 connect + DHCP 完成（最多 5s），连上则 s_wifi_up 置位退出内层循环 */
+-            for (int i = 0; i < 10 && !s_wifi_up; i++) {
+-                vTaskDelay(pdMS_TO_TICKS(500));
+-            }
+-            retry++;
+-        }
+-        /* 已连接：等待断开事件（断开时置 s_wifi_up=false 唤醒外层循环） */
+-        service_discovery_poll(__atomic_load_n(&s_dns_net_generation,__ATOMIC_RELAXED),s_wifi_up);
+-        uint32_t discovery_wait=service_discovery_wait_ms();
+-        EventBits_t events = xEventGroupWaitBits(s_wifi_events,
+-            WIFI_BIT_DISCONNECTED | WIFI_BIT_NATIVE_DIAG, pdTRUE, pdFALSE,
+-            pdMS_TO_TICKS(s_native_search && discovery_wait>50?50:discovery_wait));
+-        native_mdns_diag_poll((events & WIFI_BIT_NATIVE_DIAG) != 0);
++        }else{
++            uint32_t wait=wifi_guard_wait_ms(&state,recovery_now());
++            if(wait)(void)recovery_wait(wait);
++        }
+     }
+ }
+ 
+@@ -438,6 +475,7 @@
+     esp_netif_create_default_wifi_sta();
+     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL));
+     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
++    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event_handler, NULL));
+ 
+     wifi_init_config_t icfg = WIFI_INIT_CONFIG_DEFAULT();
+     ESP_ERROR_CHECK(esp_wifi_init(&icfg));
+--- /dev/null
++++ candidate/wifi_recovery_guard.h
+@@ -0,0 +1,101 @@
++#ifndef WIFI_RECOVERY_GUARD_H
++#define WIFI_RECOVERY_GUARD_H
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Pure policy. The existing WiFi owner serializes operations; its event adapter
++ * holds one short critical section around each call. No driver calls inside.
++ * Epochs cancel observed stale work; they do NOT atomically guard driver APIs. */
++enum wifi_guard_phase { WG_RETRY, WG_SCANNING, WG_CONNECTING, WG_DHCP,
++    WG_READY, WG_DISCONNECTING };
++enum wifi_guard_event { WG_CONNECTED, WG_GOT_IP, WG_DISCONNECTED, WG_LOST_IP };
++enum wifi_guard_action { WG_WAIT, WG_SCAN, WG_DISCOVER, WG_DISCONNECT, WG_VERIFY };
++enum { WG_CONNECT_MS=30000U, WG_DHCP_MS=30000U, WG_DISCONNECT_MS=5000U };
++typedef struct {
++    enum wifi_guard_phase phase;
++    uint32_t epoch, since_ms;
++    bool associated;
++} wifi_guard_t;
++
++static uint32_t wifi_guard_enter(wifi_guard_t *s, enum wifi_guard_phase p, uint32_t now)
++{
++    s->phase=p;s->since_ms=now;
++    if (++s->epoch==0) ++s->epoch; /* zero is an invalid operation ticket */
++    return s->epoch;
++}
++static void wifi_guard_init(wifi_guard_t *s,uint32_t now)
++{
++    s->epoch=0;s->associated=false;wifi_guard_enter(s,WG_RETRY,now);
++}
++static void wifi_guard_event(wifi_guard_t *s,enum wifi_guard_event event,uint32_t now)
++{
++    switch(event){
++    case WG_CONNECTED:
++        s->associated=true;
++        /* Duplicate connection events cannot extend DHCP or demote ready. */
++        if(s->phase!=WG_READY && s->phase!=WG_DHCP && s->phase!=WG_DISCONNECTING)
++            wifi_guard_enter(s,WG_DHCP,now);
++        break;
++    case WG_GOT_IP:
++        s->associated=true;
++        if(s->phase!=WG_READY)wifi_guard_enter(s,WG_READY,now);
++        break;
++    case WG_DISCONNECTED:
++        s->associated=false;wifi_guard_enter(s,WG_RETRY,now);break;
++    case WG_LOST_IP:
++        if(s->associated && s->phase==WG_READY)wifi_guard_enter(s,WG_DHCP,now);
++        break;
++    }
++}
++static enum wifi_guard_action wifi_guard_action(const wifi_guard_t *s,uint32_t now)
++{
++    uint32_t elapsed=now-s->since_ms;
++    if(s->phase==WG_RETRY)return WG_SCAN;
++    if(s->phase==WG_READY)return WG_DISCOVER;
++    if(s->phase==WG_CONNECTING && elapsed>=WG_CONNECT_MS)return WG_DISCONNECT;
++    if(s->phase==WG_DHCP && elapsed>=WG_DHCP_MS)return WG_DISCONNECT;
++    if(s->phase==WG_DISCONNECTING && elapsed>=WG_DISCONNECT_MS)return WG_VERIFY;
++    return WG_WAIT;
++}
++static uint32_t wifi_guard_wait_ms(const wifi_guard_t *s,uint32_t now)
++{
++    uint32_t limit=s->phase==WG_CONNECTING?WG_CONNECT_MS:
++        s->phase==WG_DHCP?WG_DHCP_MS:s->phase==WG_DISCONNECTING?WG_DISCONNECT_MS:1000U;
++    uint32_t elapsed=now-s->since_ms;
++    return elapsed>=limit?0:limit-elapsed;
++}
++static bool wifi_guard_ticket(const wifi_guard_t *s,enum wifi_guard_phase phase,uint32_t ticket)
++{
++    return ticket!=0 && s->phase==phase && s->epoch==ticket;
++}
++static uint32_t wifi_guard_begin_scan(wifi_guard_t *s,uint32_t now)
++{
++    return s->phase==WG_RETRY?wifi_guard_enter(s,WG_SCANNING,now):0;
++}
++static void wifi_guard_scan_failed(wifi_guard_t *s,uint32_t ticket,uint32_t now)
++{
++    if(wifi_guard_ticket(s,WG_SCANNING,ticket))wifi_guard_enter(s,WG_RETRY,now);
++}
++static uint32_t wifi_guard_begin_connect(wifi_guard_t *s,uint32_t ticket,uint32_t now)
++{
++    return wifi_guard_ticket(s,WG_SCANNING,ticket)?wifi_guard_enter(s,WG_CONNECTING,now):0;
++}
++static void wifi_guard_connect_failed(wifi_guard_t *s,uint32_t ticket,uint32_t now)
++{
++    /* A CONNECTED/GOT_IP/DISCONNECTED callback beats a late API result. */
++    if(wifi_guard_ticket(s,WG_CONNECTING,ticket))wifi_guard_enter(s,WG_RETRY,now);
++}
++static uint32_t wifi_guard_begin_disconnect(wifi_guard_t *s,uint32_t now)
++{
++    return wifi_guard_action(s,now)==WG_DISCONNECT?wifi_guard_enter(s,WG_DISCONNECTING,now):0;
++}
++static bool wifi_guard_recovery_probe(wifi_guard_t *s,uint32_t ticket,int evidence,uint32_t now)
++{
++    /* Evidence: 0 explicitly disconnected, 1 still associated, -1 unknown.
++     * Caller must not infer READY from netif-up alone. GOT_IP owns readiness. */
++    if(!wifi_guard_ticket(s,WG_DISCONNECTING,ticket))return false;
++    if(evidence==0){wifi_guard_event(s,WG_DISCONNECTED,now);return false;}
++    s->since_ms=now; /* another bounded recovery attempt, never a fresh DHCP wait */
++    return true;
++}
++#endif
+--- /dev/null
++++ candidate/wifi_recovery_adapter.inc
+@@ -0,0 +1,107 @@
++/* Included after WIFI_BIT definitions, before the event handler. */
++#include "wifi_recovery_guard.h"
++#define WIFI_BIT_PROGRESS BIT3
++static portMUX_TYPE s_wifi_guard_mux = portMUX_INITIALIZER_UNLOCKED;
++static wifi_guard_t s_wifi_guard = {.phase=WG_RETRY,.epoch=1};
++static uint32_t s_wifi_controlled_disconnect;
++static bool s_wifi_event_publishing;
++static uint32_t recovery_now(void){return (uint32_t)(esp_timer_get_time()/1000);}
++static bool recovery_snapshot(wifi_guard_t *value)
++{
++    portENTER_CRITICAL(&s_wifi_guard_mux);*value=s_wifi_guard;
++    bool published=!s_wifi_event_publishing;
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return published;
++}
++static bool recovery_event_begin(enum wifi_guard_event event)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    s_wifi_event_publishing=true;
++    bool controlled=event==WG_DISCONNECTED &&
++        __atomic_exchange_n(&s_wifi_controlled_disconnect,0,__ATOMIC_ACQ_REL)!=0;
++    if(event==WG_GOT_IP || event==WG_CONNECTED)
++        __atomic_store_n(&s_wifi_controlled_disconnect,0,__ATOMIC_RELEASE);
++    wifi_guard_event(&s_wifi_guard,event,now);portEXIT_CRITICAL(&s_wifi_guard_mux);
++    xEventGroupSetBits(s_wifi_events,WIFI_BIT_PROGRESS);
++    return controlled;
++}
++static void recovery_event_end(void)
++{
++    portENTER_CRITICAL(&s_wifi_guard_mux);s_wifi_event_publishing=false;
++    portEXIT_CRITICAL(&s_wifi_guard_mux);
++    xEventGroupSetBits(s_wifi_events,WIFI_BIT_PROGRESS);
++}
++static void recovery_event(enum wifi_guard_event event)
++{
++    recovery_event_begin(event);recovery_event_end();
++}
++static bool recovery_event_pending(void)
++{
++    portENTER_CRITICAL(&s_wifi_guard_mux);bool pending=s_wifi_event_publishing;
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return pending;
++}
++static uint32_t recovery_begin_scan(void)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    uint32_t token=s_wifi_event_publishing?0:wifi_guard_begin_scan(&s_wifi_guard,now);
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return token;
++}
++static uint32_t recovery_begin_connect(uint32_t ticket)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    uint32_t token=s_wifi_event_publishing?0:wifi_guard_begin_connect(&s_wifi_guard,ticket,now);
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return token;
++}
++static void recovery_scan_failed(uint32_t ticket)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    wifi_guard_scan_failed(&s_wifi_guard,ticket,now);portEXIT_CRITICAL(&s_wifi_guard_mux);
++}
++static void recovery_connect_failed(uint32_t ticket)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    wifi_guard_connect_failed(&s_wifi_guard,ticket,now);portEXIT_CRITICAL(&s_wifi_guard_mux);
++}
++static bool recovery_ticket(enum wifi_guard_phase phase,uint32_t ticket)
++{
++    portENTER_CRITICAL(&s_wifi_guard_mux);
++    bool valid=!s_wifi_event_publishing && wifi_guard_ticket(&s_wifi_guard,phase,ticket);
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return valid;
++}
++static uint32_t recovery_begin_disconnect(void)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    uint32_t token=s_wifi_event_publishing?0:wifi_guard_begin_disconnect(&s_wifi_guard,now);
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return token;
++}
++static bool recovery_probe(uint32_t ticket,int evidence)
++{
++    uint32_t now=recovery_now();portENTER_CRITICAL(&s_wifi_guard_mux);
++    bool retry=!s_wifi_event_publishing && wifi_guard_recovery_probe(&s_wifi_guard,ticket,evidence,now);
++    portEXIT_CRITICAL(&s_wifi_guard_mux);return retry;
++}
++static EventBits_t recovery_wait(uint32_t ms)
++{
++    return xEventGroupWaitBits(s_wifi_events,
++        WIFI_BIT_DISCONNECTED|WIFI_BIT_CONNECTED|WIFI_BIT_PROGRESS|WIFI_BIT_NATIVE_DIAG,
++        pdTRUE,pdFALSE,pdMS_TO_TICKS(ms));
++}
++static void recovery_request_disconnect(uint32_t ticket)
++{
++    if(!recovery_ticket(WG_DISCONNECTING,ticket))return;
++    __atomic_store_n(&s_wifi_controlled_disconnect,ticket,__ATOMIC_RELEASE);
++    /* This check cancels observed events, not calls already accepted by driver. */
++    if(!recovery_ticket(WG_DISCONNECTING,ticket)){
++        __atomic_compare_exchange_n(&s_wifi_controlled_disconnect,&ticket,0,false,
++                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);return;
++    }
++    esp_err_t rc=esp_wifi_disconnect();
++    if(rc==ESP_ERR_WIFI_NOT_CONNECT){
++        (void)recovery_probe(ticket,0);
++        /* Physical absence does not consume an already queued disconnect event.
++         * Its marker is settled by that callback or the next connected phase. */
++    }else if(rc!=ESP_OK){
++        ESP_LOGW(TAG,"wifi_recovery:disconnect rc=%ld",(long)rc);
++        __atomic_compare_exchange_n(&s_wifi_controlled_disconnect,&ticket,0,false,
++                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
++    }
++}

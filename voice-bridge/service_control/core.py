@@ -196,6 +196,10 @@ class ControlCore:
         value = self.provider.inspect(name)
         with self.lock:enabled = self.enabled and not self.stop_requested
         created = self.provider.created(name)
+        # Capture provider proof before the local-startup timeout below can
+        # synthesize ABSENT for a process that is still alive.
+        confirmed_dead_owned=(created and value.get('state')=='FAILED' and
+                              value.get('lifecycle')=='ABSENT' and value.get('owner')=='created')
         local_fault=value.get('fault_kind') in ('local_no_listener','local_no_http')
         # Compatibility for the explicitly documented old local-startup reason.
         local_fault=local_fault or (value.get('reason')=='创建进程在运行，监听归属尚未确认')
@@ -206,8 +210,11 @@ class ControlCore:
             self.failure_count[name]=self.failure_count.get(name,0)+1
             if self.failure_count[name]>=2:value=dict(value,lifecycle='ABSENT',fault_kind='local_startup_timeout')
         if value.get("lifecycle") == "ABSENT" and enabled:
-            manual=name in self.manual_attempts
-            if manual:self.manual_attempts.discard(name)
+            with self.lock:
+                manual=name in self.manual_attempts
+                explicit_retry=(manual and self.active_operation is not None and
+                                self.active_operation.get('command')=='retry')
+                if manual:self.manual_attempts.discard(name)
             has_history = bool(self.recoveries.get(name))
             if created or has_history or name in self.managed_roles:
                 if not timed_out:self.failure_count[name] = self.failure_count.get(name,0)+1
@@ -215,7 +222,7 @@ class ControlCore:
                     stamps=self.recoveries.get(name,[]);now=self.clock()
                     delay=max([0]+([stamps[-1]+30-now] if stamps else [])+([stamps[0]+300-now] if len(stamps)>=2 else []))
                     value = result("FAILED","自动恢复达到冷却/次数限制",lifecycle="UNHEALTHY_CREATED",retry_after_s=round(delay,1))
-                elif not created or self.failure_count[name]>=2:
+                elif not created or self.failure_count[name]>=2 or (explicit_retry and confirmed_dead_owned):
                     # Reserve/persist before stop/start; dead groups can lose
                     # their created handle across a core restart or failed start.
                     if not manual:self.recoveries.setdefault(name,[]).append(self.clock())

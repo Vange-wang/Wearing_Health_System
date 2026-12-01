@@ -15,6 +15,8 @@
 
 ## 单独保留的候选
 
+- 12月1日联网与管理器现场候选：回退标签 `before-acoustic-probe-20261201`；[运行范围、实测与未完成项](../Code文档/测试报告/2026-12-01-联网与语音入口阶段记录.md)。仍位于可靠性候选分支，不替代main。
+
 - [12月1日可靠性诊断与恢复](https://github.com/Vange-wang/Wearing_Health_System/tree/codex/reliability-20261201)：电脑发现恢复已受控加载，设备为临时数值诊断；[回退范围与未验收项](../Code文档/测试报告/2026-12-01-发现恢复与诊断回退点.md)。独立回退标签 `before-manager-retry-20261201`，不替代既有正常固件回退标签。
 - [11月11日唤醒与上传恢复](https://github.com/Vange-wang/Wearing_Health_System/tree/codex/box3-wake-upload-candidate-20261111)，d63129d，未安装，仅有限真机试验准入，仍有空答语义、打断日志、实际播放与首字验证要求。
 - [10月24日提示音期间收音](https://github.com/Vange-wang/Wearing_Health_System/tree/codex/box3-ack-onset-20261024)，历史候选。
