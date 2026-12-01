@@ -10,8 +10,12 @@ ROOT = HERE.parents[2]
 
 def reconstruct():
     manifest = json.loads((HERE / "source-manifest.json").read_text(encoding="utf-8"))
-    patch = (HERE / "hint.patch").read_bytes()
+    # Git may materialize this text patch with CRLF on Windows. Hash its
+    # canonical LF representation only; do not normalize either C source.
+    patch = (HERE / "hint.patch").read_bytes().replace(b"\r\n", b"\n")
     digest = lambda value: hashlib.sha256(value).hexdigest()
+    assert manifest["patch_sha256_basis"] == "canonical_lf_crlf_to_lf_only", "unsupported patch hash contract"
+    assert b"\r" not in patch, "bare CR is not an accepted patch line ending"
     assert digest(patch) == manifest["patch_sha256"], "patch hash mismatch"
     reference = manifest["baseline_commit"] + ":" + manifest["source_path"]
     original = subprocess.check_output(["git", "show", reference], cwd=ROOT)

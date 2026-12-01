@@ -12,6 +12,8 @@
 
 固定基线、源文件位置、补丁和前后 SHA256 见 `source-manifest.json`。保留原文件 CRLF；不统一转换工程行尾。此变更可以与相邻 `2026-12-01-wifi-recovery` 候选组合：两者修改不同源文件。正常 SDK 镜像基于该 WiFi 恢复版，仅替换 `discovery_hint.c.obj`，其余 25 个 main archive 成员一致。
 
+补丁摘要合同：清单中的 `patch_sha256` 对补丁的 canonical LF 字节计算，只把 `CRLF` 替换为 `LF`。这样 Windows `core.autocrlf=true` 检出的补丁仍可校验；不去 BOM、不修剪空格、不容忍裸 CR 或其他内容变化。基底 C 源码始终通过固定 Git 对象读取，基底和候选仍按原始 CRLF 字节核对各自精确 SHA256，绝不对它们做行尾归一化。已在隔离 LF、CRLF 导出中实际复现相同候选，两种导出各通过 40 项完整实际 C 测试；此处没有修改 Git 配置。
+
 在项目根目录运行以下命令，只读取固定 Git 对象并在内存应用这三行删除，不修改工作区或 Git 索引：
 
 ```powershell
