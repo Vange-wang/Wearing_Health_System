@@ -4,6 +4,8 @@
 
 源码基线为 `box3-before-mic-boot-20261110` 的 `recovery/box3/2026-11-10-running/firmware/main/`。将本目录 `wifi.patch` 应用到基线 main 目录，可恢复本轮变更后的 `voice_agent.c` 和新增的 `wifi_recovery_guard.h`、`wifi_recovery_adapter.inc`。音频、唤醒、字幕、BLE源文件来自同一固定基线，没有混入工作区旧实验。
 
+字节复现注意：原 `voice_agent.c` 保持 CRLF；两个新增文件的冻结源使用 LF。该补丁为 CRLF 文本，应用后只将 `wifi_recovery_guard.h` 和 `wifi_recovery_adapter.inc` 的 CRLF 转为 LF，再核对下列摘要。已在隔离目录从远端标签基线实际应用并验证三个文件摘要全部一致；不能对整个工程统一转换行尾。
+
 冻结源摘要：voice_agent.c `445f74ec9410f74e3aa9944e6078934f25b208d19b67d9951dc8c03077ce4c0c`；guard `c67da64c8a73f6309d80e5237e40e3d06e4d147d8bb69b6e55a93c8c588a5ee4`；adapter `2b40db9d56acfb7d5d415cd7813f9e8113cd1ae2ea2167294e60b9e75972ead6`。本机应用镜像 SHA256 `299210c9ed954fed4500004f6bff3944a001c20c0f8130c68a4ea781b0ac4a44`，3,072,368字节。镜像及本机配置不上传。
 
 行为：分别跟踪连接、等IP、就绪与断开恢复；GOT_IP可取消旧退避；扫描返回和外部调用前复核代次；不在仍连接或等待IP时重复扫描。连接/等IP各30秒、断开确认5秒是失败恢复边界，成功路径不新增固定等待。AP选择、认证、安全配置保持基线。

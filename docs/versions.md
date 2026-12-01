@@ -15,6 +15,8 @@
 
 ## 单独保留的候选
 
+- 12月1日发现地址修复：[源码与重建入口](../recovery/candidates/2026-12-01-discovery-hint/README.md)；[原版失败、对照及修复版联网实测](../recovery/candidates/2026-12-01-discovery-hint/field-report.md)。独立回退标签 `before-round-recovery-20261201`；现用受控镜像为 `2218d123`，电脑服务源码沿用 `4782a541`。仅本次联网恢复通过，唤醒、复杂收声及连续对话仍待验收，不替代 main。
+
 - 12月1日联网与管理器现场候选：回退标签 `before-acoustic-probe-20261201`；[运行范围、实测与未完成项](../Code文档/测试报告/2026-12-01-联网与语音入口阶段记录.md)。仍位于可靠性候选分支，不替代main。
 
 - [12月1日可靠性诊断与恢复](https://github.com/Vange-wang/Wearing_Health_System/tree/codex/reliability-20261201)：电脑发现恢复已受控加载，设备为临时数值诊断；[回退范围与未验收项](../Code文档/测试报告/2026-12-01-发现恢复与诊断回退点.md)。独立回退标签 `before-manager-retry-20261201`，不替代既有正常固件回退标签。

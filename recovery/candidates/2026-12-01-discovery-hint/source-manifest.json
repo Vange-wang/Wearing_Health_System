@@ -1,0 +1,15 @@
+{
+  "status": "CONTROLLED_NETWORK_TEST_PASSED_NOT_FULL_VOICE_ACCEPTANCE",
+  "baseline_commit": "64bc1b994f0a7ee1dd1e2139800acf0e25c4eb23",
+  "baseline_tag": "box3-before-mic-boot-20261110",
+  "source_path": "recovery/box3/2026-11-10-running/firmware/main/discovery_hint.c",
+  "baseline_sha256": "2e66b5c529927899a6a0cd51b6e4e4096937fb0b598bb7547131e1681c47c9ba",
+  "candidate_sha256": "155a6312d11c4c6a6e1c78f3dd7a65306faf0a276d3296d6af70138236f3be99",
+  "patch_sha256": "50ee13cbdc6c491c1a9cef3353a3c25f255e0e5452c33dd5e3c6073f78b15d8e",
+  "line_endings": "CRLF; preserve all bytes except the three removed lines",
+  "runtime_base": "2026-12-01-wifi-recovery, application SHA256 299210c9ed954fed4500004f6bff3944a001c20c0f8130c68a4ea781b0ac4a44",
+  "normal_candidate_image_sha256": "2218d1235f9f551d98ae52159557e8c8bb4b407fd7cc20107c0b69a80fced05d",
+  "normal_candidate_image_bytes": 3072320,
+  "sdk_object_delta": "discovery_hint.c.obj only; other 25 main archive members unchanged",
+  "private_artifacts_included": false
+}

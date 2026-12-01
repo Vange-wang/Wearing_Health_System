@@ -1,0 +1,12 @@
+--- a/main/discovery_hint.c
++++ b/main/discovery_hint.c
+@@ -74,9 +74,6 @@
+ unsigned discovery_hint_target(const uint8_t local[4],const uint8_t mask[4],uint8_t target[4])
+ {
+     if(!local || !mask || !target)return 0;
+-    /* Temporary untrusted unicast seed; existing response authentication is unchanged. */
+-    const uint8_t seed[4]={172,20,10,4};
+-    if(peer(seed,local,mask)){memcpy(target,seed,4);return 3;}
+     LOCK();unsigned selected=0;
+     if(h.ram_valid && usable(h.ram,local,mask)){memcpy(target,h.ram+4,4);selected=2;}
+     else if(h.stored_valid && usable(h.stored,local,mask)){memcpy(target,h.stored+4,4);selected=2;}
