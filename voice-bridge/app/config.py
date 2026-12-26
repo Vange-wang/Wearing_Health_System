@@ -23,6 +23,17 @@ class Config:
         self._data = data or {}
         v2 = self._data.get('voice_v2', {})
         self.voice_v2_enabled = v2.get('enabled', False)
+        self.voice_v2_local_voice = v2.get('local_voice', 'off')
+        if self.voice_v2_local_voice is False:
+            self.voice_v2_local_voice = 'off'
+        if self.voice_v2_local_voice not in ('off', 'piper'):
+            raise ConfigError('invalid voice_v2.local_voice')
+        self.voice_v2_speaker = v2.get('speaker', 0)
+        self.voice_v2_speed = v2.get('speech_speed', 1.0)
+        if type(self.voice_v2_speaker) is not int or self.voice_v2_speaker != 0:
+            raise ConfigError('invalid voice_v2.speaker')
+        if type(self.voice_v2_speed) not in (int, float) or not 0.8 <= self.voice_v2_speed <= 1.2:
+            raise ConfigError('invalid voice_v2.speech_speed')
         self.voice_v2_web_search = v2.get('web_search', False)
         if type(self.voice_v2_web_search) is not bool:
             raise ConfigError('voice_v2 web_search must be boolean')

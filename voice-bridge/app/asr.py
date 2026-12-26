@@ -3,6 +3,7 @@
 可插拔：换引擎只改 config + 新增一个 ASRBase 实现，业务代码不动。
 """
 import logging
+import os
 import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -54,6 +55,24 @@ def read_wav_16k_mono(wav_path: Path, sample_rate: int = 16000) -> np.ndarray:
     return samples
 
 
+def _available_cpus() -> int:
+    """Read process affinity once at model load. Never change the CPU mask."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            process, system = ctypes.c_size_t(), ctypes.c_size_t()
+            ok = ctypes.windll.kernel32.GetProcessAffinityMask(
+                ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(system)
+            )
+            if ok and process.value:
+                return process.value.bit_count()
+        elif hasattr(os, "sched_getaffinity"):
+            return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, ImportError, OSError):
+        pass
+    return min(os.cpu_count() or 2, 2)
+
+
 class SherpaOnnxASR(ASRBase):
     def __init__(self, model_dir: Path, sample_rate: int = 16000):
         self.sample_rate = sample_rate
@@ -69,11 +88,12 @@ class SherpaOnnxASR(ASRBase):
             raise ASRModelLoadError(f"模型文件缺失: {model_dir}（需 model.int8.onnx + tokens.txt）")
 
         try:
+            cpus = _available_cpus()
             self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(model),
                 tokens=str(tokens),
                 use_itn=True,
-                num_threads=2,
+                num_threads=4 if cpus >= 8 else min(cpus, 2),
                 debug=False,
             )
         except Exception as e:

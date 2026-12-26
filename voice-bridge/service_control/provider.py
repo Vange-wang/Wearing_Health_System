@@ -9,7 +9,7 @@ import time
 import uuid
 import ipaddress
 import math
-from .checks import result, voice_health
+from .checks import result, voice_health, public_voice_expectation
 from .identity import component_identity, classify, invocation, normal
 from .ipc import request
 from .observations import get_json, observe_dependencies, selected_voice_health
@@ -72,19 +72,8 @@ def _neighbor_budget(path,now):
 
 
 def public_tts_expectation(path):
-    """Refresh public expectations only; never reload env/credential sources."""
-    import yaml
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("tts"), dict):
-        raise ValueError("public TTS configuration missing")
-    tts = data["tts"]
-    primary = tts.get("primary")
-    interval = tts.get("probe_interval_s", 300)
-    if primary not in ("edge", "mimo") or type(primary) is not str:
-        raise ValueError("public TTS primary invalid")
-    if type(interval) is not int or not 1 <= interval <= 86400:
-        raise ValueError("public TTS probe interval invalid")
-    return primary, interval
+    """Keep the historical pair for readers that only need the base voice."""
+    return public_voice_expectation(path)[:2]
 
 
 def service_paths(paths, role, owner):
@@ -172,12 +161,14 @@ class WindowsProvider:
         self._stage('configuration_receipt')
         self.can_manage = self._receipt()
         try:
-            primary, interval = public_tts_expectation(self.voice_dir / "config.yaml")
+            primary, interval, enabled, local = public_voice_expectation(self.voice_dir / "config.yaml")
             if self.cfg is None:
                 from app.config import load_config
                 self.cfg=load_config()
             self.cfg.tts_primary = primary
             self.cfg.tts_probe_interval_s = interval
+            self.cfg.voice_v2_enabled = enabled
+            self.cfg.voice_v2_local_voice = local
         except Exception:
             return result("FAILED","公开TTS配置无效或现有配置无法加载；查看排查手册")
         self._stage('native_inventory');self.records,self.listeners=inventory()
@@ -408,7 +399,7 @@ class WindowsProvider:
             self._box_evidence_at=time.monotonic()
             body=selected_voice_health(self.cfg,"http://127.0.0.1:8710")
             self._box_evidence={key:body.get(key) for key in ('pc_instance','box_link','discovery_udp')} if isinstance(body,dict) else None
-            health=voice_health(body,self.cfg.tts_primary,self.cfg.tts_probe_interval_s)
+            health=voice_health(body,self.cfg.tts_primary,self.cfg.tts_probe_interval_s,cfg=self.cfg)
             # A newly created server may still be in ASR/model lifespan startup.
             if body is None and identity["owner"]=="created":health=result("STARTING","模型/服务尚未完成启动")
             if identity["owner"]=="created" and not owners:health=result("STARTING","创建进程在运行，监听归属尚未确认",fault_kind='local_no_listener')

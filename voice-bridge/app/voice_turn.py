@@ -72,6 +72,13 @@ class Turn:
     events: dict = field(default_factory=dict)
     user_saved: bool = False
     retired_at: float = 0.0
+    aborted_audio: bool = False
+    prior_receipt_digest: bytes = b''
+
+    def has_interrupted_receipt(self):
+        start = self.events.get(1)
+        return (start is not None and start[:3] == (self.revision, 1, 'play_started')
+                and self.events.get(3) == (self.revision, 3, 'interrupted', 0, None, None, None))
 
 
 class TurnStore:
@@ -109,11 +116,13 @@ class TurnStore:
         turn.timer = asyncio.get_running_loop().call_later(
             self.limits.ttl, self.retire, turn, 'expired')
 
-    def retire(self, turn, reason='cancelled', *, cancel_candidate=True):
+    def retire(self, turn, reason='cancelled', *, cancel_candidate=True, failed_output=False):
         if not turn.active: return
         turn.active = False
         turn.retired_at = time.monotonic()
         turn.failure = reason
+        turn.aborted_audio = failed_output and turn.expected_tx_bytes > 0 and not turn.generated
+        turn.prior_receipt_digest = b''
         if turn.timer: turn.timer.cancel()
         if cancel_candidate and turn.candidate and turn.candidate is not asyncio.current_task(): turn.candidate.cancel()
         for seg in turn.segments.values():
@@ -132,9 +141,9 @@ class TurnStore:
     def forget(self,turn):
         if turn.timer:turn.timer.cancel()
         for seg in turn.segments.values():seg.text=''
-        # Keep only the last delivered turn's numeric proofs for the next
-        # upload. The device may piggyback them after an arbitrarily long idle.
-        if turn is not self.turn or not turn.delivered:
+        # BOX can piggyback a completed OR interrupted playback after an
+        # arbitrarily long idle. Only already accepted proofs may be repeated.
+        if turn is not self.turn or not (turn.delivered or turn.has_interrupted_receipt()):
             turn.events.clear()
         turn.draft=None
         self.retired.pop((turn.session,turn.number),None)
@@ -289,8 +298,10 @@ class TurnStore:
             turn=self.retired.get((session,number))
         if turn is None: raise TurnError('event_owner')
         expired = not turn.active and time.monotonic()-turn.retired_at>self.limits.ttl
-        if expired and not (prior and turn is self.turn and turn.delivered):
+        if expired and not (prior and turn is self.turn and (turn.delivered or turn.has_interrupted_receipt())):
             raise TurnError('expired')
+        if type(revision) is not int or type(frames) is not int:
+            raise TurnError('invalid_event',400)
         proof = None
         if kind == 'play_finished':
             if completion != 'tx_dma_completed':raise TurnError('incomplete_delivery')
@@ -306,6 +317,17 @@ class TurnStore:
         if expired:raise TurnError('expired')
         if len(turn.events)>=64:raise TurnError('event_capacity',413)
         if not turn.active:
+            # A synthesis error can terminate a response after F but before D.
+            # Accept only the BOX's numeric start/interruption in that case.
+            # Never revive this turn, commit its draft, or accept completion.
+            if (turn is self.turn and turn.aborted_audio and revision == turn.revision
+                    and frames == 0 and completion is None and tx is None):
+                start = turn.events.get(1)
+                if ((event_seq == 1 and kind == 'play_started')
+                        or (event_seq == 3 and kind == 'interrupted' and generation is None
+                            and start is not None and start[:3] == (revision, 1, 'play_started'))):
+                    turn.events[event_seq] = event
+                    return 'retired_receipt'
             if turn.failure=='superseded' and kind in ('play_started','interrupted') and revision==turn.revision:
                 self.save_input(turn)
                 turn.events[event_seq]=event

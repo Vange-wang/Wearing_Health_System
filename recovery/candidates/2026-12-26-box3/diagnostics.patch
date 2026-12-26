@@ -1,0 +1,100 @@
+diff --git diag-base/components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c diag-new/components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c
+index e5c35b4..dc02056 100644
+--- diag-base/components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c
++++ diag-new/components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c
+@@ -19,6 +19,14 @@
+ #include "esp_lvgl_port.h"
+ #include "esp_lvgl_port_priv.h"
+ 
++static uint32_t spi_submit, spi_done, spi_errors;
++void display_diag_port(uint32_t *s, uint32_t *d, uint32_t *e)
++{
++    *s = __atomic_load_n(&spi_submit, __ATOMIC_RELAXED);
++    *d = __atomic_load_n(&spi_done, __ATOMIC_RELAXED);
++    *e = __atomic_load_n(&spi_errors, __ATOMIC_RELAXED);
++}
++
+ #define LVGL_PORT_PPA   (CONFIG_LVGL_PORT_ENABLE_PPA)
+ 
+ #if LVGL_PORT_PPA
+@@ -510,6 +518,7 @@ static bool lvgl_port_flush_io_ready_callback(esp_lcd_panel_io_handle_t panel_io
+ {
+     lv_display_t *disp_drv = (lv_display_t *)user_ctx;
+     assert(disp_drv != NULL);
++    __atomic_fetch_add(&spi_done, 1, __ATOMIC_RELAXED);
+     lv_disp_flush_ready(disp_drv);
+     return false;
+ }
+@@ -755,7 +764,9 @@ static void lvgl_port_flush_callback(lv_display_t *drv, const lv_area_t *area, u
+             xSemaphoreTake(disp_ctx->trans_sem, portMAX_DELAY);
+         }
+     } else {
+-        esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
++        __atomic_fetch_add(&spi_submit, 1, __ATOMIC_RELAXED);
++        if (esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map) != ESP_OK)
++            __atomic_fetch_add(&spi_errors, 1, __ATOMIC_RELAXED);
+     }
+ 
+     if (disp_ctx->disp_type == LVGL_PORT_DISP_TYPE_RGB || (disp_ctx->disp_type == LVGL_PORT_DISP_TYPE_DSI
+diff --git diag-base/components/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c diag-new/components/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c
+index 4ec0b1d..5f44788 100644
+--- diag-base/components/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c
++++ diag-new/components/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c
+@@ -82,7 +82,23 @@ void lv_lodepng_deinit(void)
+  * @param header    image information is set in header parameter
+  * @return          LV_RESULT_OK: no error; LV_RESULT_INVALID: can't get the info
+  */
++static uint32_t info_enter, info_leave, open_enter, open_leave;
++void display_diag_png(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
++{
++    *a = __atomic_load_n(&info_enter, __ATOMIC_RELAXED);
++    *b = __atomic_load_n(&info_leave, __ATOMIC_RELAXED);
++    *c = __atomic_load_n(&open_enter, __ATOMIC_RELAXED);
++    *d = __atomic_load_n(&open_leave, __ATOMIC_RELAXED);
++}
++static lv_result_t real_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header);
+ static lv_result_t decoder_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header)
++{
++    __atomic_fetch_add(&info_enter, 1, __ATOMIC_RELAXED);
++    lv_result_t result = real_info(decoder, dsc, header);
++    __atomic_fetch_add(&info_leave, 1, __ATOMIC_RELAXED);
++    return result;
++}
++static lv_result_t real_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header)
+ {
+     LV_UNUSED(decoder); /*Unused*/
+ 
+@@ -136,7 +152,15 @@ static lv_result_t decoder_info(lv_image_decoder_t * decoder, lv_image_decoder_d
+  * @param dsc       decoded image descriptor
+  * @return          LV_RESULT_OK: no error; LV_RESULT_INVALID: can't open the image
+  */
++static lv_result_t real_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc);
+ static lv_result_t decoder_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc)
++{
++    __atomic_fetch_add(&open_enter, 1, __ATOMIC_RELAXED);
++    lv_result_t result = real_open(decoder, dsc);
++    __atomic_fetch_add(&open_leave, 1, __ATOMIC_RELAXED);
++    return result;
++}
++static lv_result_t real_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc)
+ {
+     LV_UNUSED(decoder);
+     LV_PROFILER_DECODER_BEGIN_TAG("lv_lodepng_decoder_open");
+diff --git diag-base/main/voice_agent.c diag-new/main/voice_agent.c
+index 27e769a..9e912fc 100644
+--- diag-base/main/voice_agent.c
++++ diag-new/main/voice_agent.c
+@@ -2416,6 +2416,13 @@ static void status_task(void *arg)
+ 
+ /* Local metadata only: no scan, DNS query, connection, credential or reset. */
+ static uint32_t dns_network_generation(void) { return __atomic_load_n(&s_dns_net_generation,__ATOMIC_RELAXED); }
++void voice_dns_diag_dump(void)
++{
++    ESP_LOGI(TAG, "dnsnet:passive generation=%lu native_attempted=%d reset_pending=%d",
++             (unsigned long)dns_network_generation(),
++             (int)__atomic_load_n(&s_native_mdns_attempted, __ATOMIC_ACQUIRE),
++             (int)__atomic_load_n(&s_mdns_need_reset, __ATOMIC_ACQUIRE));
++}
+ void voice_dns_net_snapshot(void)
+ {
+     wifi_ap_record_t ap={0};

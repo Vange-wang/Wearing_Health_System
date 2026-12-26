@@ -5,11 +5,12 @@ def snapshot(service):
     if service is None:
         return {'protocol':'voice-v2','process_alive':True,'ready':False,'status':'unavailable',
                 'reason':'not_initialized','providers':{},'recent_requests':{}}
-    tts=service.tts.health() if service.tts is not None else {}
+    selected = service._pick_dialogue_tts(False) if hasattr(service, '_pick_dialogue_tts') else service.tts
+    tts=selected.health() if selected is not None else {}
     asr_ok=service.asr is not None and (
         type(service.asr) is not SherpaOnnxASR or getattr(service.asr,'recognizer',None) is not None)
     model_ok=service.model is not None
-    tts_ok=bool(service.tts is not None and tts.get('active_engine') not in (None,'unavailable')
+    tts_ok=bool(selected is not None and tts.get('active_engine') not in (None,'unavailable')
                 and tts.get('last_probe_ok') is True)
     ready=bool(service.initialized and asr_ok and model_ok and tts_ok)
     providers={
@@ -18,7 +19,7 @@ def snapshot(service):
                'initialized':asr_ok,'last_call_ok':getattr(service.asr,'last_call_ok',None)},
         'llm':{'provider':getattr(service.model,'name',None),'model':getattr(service.model,'model',None),
                'initialized':model_ok,**service.last_model_report},
-        'tts':dict(tts,initialized=service.tts is not None),
+        'tts':dict(tts,initialized=selected is not None),
     }
     # Recent failure remains visible; it is not evidence of process/network loss.
     return {'protocol':'voice-v2','process_alive':True,'ready':ready,

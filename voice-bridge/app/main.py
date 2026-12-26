@@ -132,6 +132,7 @@ _voice_v2_service = None
 _voice_v2_asr = None
 _voice_v2_search_ack = None
 _voice_v2_dialogue_tts = None
+_voice_v2_local_tts = None
 
 def _resolve_voice_v2():
     global _voice_v2_service
@@ -147,6 +148,7 @@ def _resolve_voice_v2():
             web_search=cfg.voice_v2_web_search,
             search_ack=_voice_v2_search_ack,
             dialogue_tts=_voice_v2_dialogue_tts,
+            local_tts=_voice_v2_local_tts,
         )
     return _voice_v2_service
 
@@ -189,6 +191,8 @@ async def startup():
     global asr, streaming_asr, llm, lightweight_llm, tts, vad, pipeline, knowledge, health_store
     global alert_outbox, wechat_pusher
     global _startup_resources, _voice_v2_asr, _voice_v2_dialogue_tts
+    global _voice_v2_local_tts, _voice_v2_service
+    _voice_v2_service = _voice_v2_local_tts = None
     _voice_v2_dialogue_tts = None
     if cfg.voice_v2_enabled and cfg.weather_enabled:
         from .weather_dns import cache as weather_dns_cache
@@ -246,9 +250,26 @@ async def startup():
         _background_task(_startup_resources.call(lightweight_llm.warmup))
         # 方案1：周期心跳保温（保持 TLS 连接热，llm_ttft 稳定 ~500ms）
         lightweight_llm.start_heartbeat()
+    if (cfg.voice_v2_enabled and cfg.tts_primary == "edge"
+            and getattr(cfg, "voice_v2_local_voice", "off") == "piper"):
+        try:
+            from .local_voice import load_local_voice
+            local = await _startup_resources.call(load_local_voice, cfg)
+            if await local.probe():
+                _voice_v2_local_tts = local
+                _background_task(local.maintain_health(cfg.tts_probe_interval_s))
+                logger.info("V2 local speech ready: %s", local.active_engine)
+            else:
+                logger.warning("V2 local speech probe failed; using configured base voice")
+        except Exception as exc:
+            logger.warning("V2 local speech unavailable: %s", type(exc).__name__)
+
     try:
         tts = create_tts(cfg)
-        await probe_edge(tts, cfg.tts_probe_timeout)
+        if _voice_v2_local_tts is None:
+            await probe_edge(tts, cfg.tts_probe_timeout)
+        else:
+            _background_task(probe_edge(tts, cfg.tts_probe_timeout))
     except Exception as e:
         tts_load_error = str(e)
         logger.error("TTS 初始化失败: %s", e)
@@ -260,16 +281,17 @@ async def startup():
         _background_task(_tts_probe_loop())
 
     # Independent Edge instance: dialogue prosody must not change the alert TTS.
-    if cfg.voice_v2_enabled and tts is not None and cfg.tts_primary == "edge":
+    if (cfg.voice_v2_enabled and tts is not None and cfg.tts_primary == "edge"
+            and _voice_v2_local_tts is None):
         try:
             voice = TTSEngine(
-                EdgeTTS(cfg.tts_edge_voice, "-3%", "+0Hz", proxy=cfg.tts_edge_proxy),
+                EdgeTTS(cfg.tts_edge_voice, "+0%", "+0Hz", proxy=cfg.tts_edge_proxy),
                 probe_timeout=cfg.tts_probe_timeout,
             )
             if await voice.probe():
                 _voice_v2_dialogue_tts = voice
                 _background_task(voice.maintain_health(cfg.tts_probe_interval_s))
-                logger.info("Natural dialogue voice ready: rate=-3%% pitch=+0Hz (alerts unchanged)")
+                logger.info("Natural dialogue voice ready: rate=+0% pitch=+0Hz (alerts unchanged)")
             else:
                 logger.warning("Natural dialogue voice probe failed; keeping base speech")
         except Exception as exc:
@@ -346,7 +368,7 @@ async def startup():
     global _voice_v2_search_ack
     _voice_v2_search_ack = None
     ack_texts = list(cfg.pipeline_ack_query)
-    if cfg.voice_v2_enabled and cfg.voice_v2_web_search:
+    if _voice_v2_local_tts is None and cfg.voice_v2_enabled and cfg.voice_v2_web_search:
         ack_texts.append("正在搜索。")
     if tts is not None and ack_texts:
         async def _synth_one(text):
@@ -355,13 +377,19 @@ async def startup():
             except Exception as e:
                 logger.warning("安抚语预合成失败(%s): %s", text, e)
                 return None
-        results = await asyncio.gather(*[_synth_one(t) for t in ack_texts])
-        if cfg.voice_v2_enabled and cfg.voice_v2_web_search:
-            result = results.pop()
-            if result and result[1] and len(result[1]) <= 256 * 1024:
-                _voice_v2_search_ack = result[1]
-        acknowledgements["query"] = [r for r in results if r is not None]
-        logger.info("安抚语预合成完成：%d/%d 个", len(acknowledgements["query"]), len(ack_texts))
+        async def _warm_base():
+            global _voice_v2_search_ack
+            results = await asyncio.gather(*[_synth_one(t) for t in ack_texts])
+            if _voice_v2_local_tts is None and cfg.voice_v2_enabled and cfg.voice_v2_web_search:
+                result = results.pop()
+                if result and result[1] and len(result[1]) <= 256 * 1024:
+                    _voice_v2_search_ack = result[1]
+            acknowledgements["query"][:] = [r for r in results if r is not None]
+            logger.info("安抚语预合成完成：%d/%d 个", len(acknowledgements["query"]), len(ack_texts))
+        if _voice_v2_local_tts is not None:
+            _background_task(_warm_base())
+        else:
+            await _warm_base()
 
     if asr is not None and llm is not None and tts is not None:
         pipeline = StreamingPipeline(

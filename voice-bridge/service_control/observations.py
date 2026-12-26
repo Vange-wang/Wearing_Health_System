@@ -125,7 +125,7 @@ def observe_dependencies(cfg, paths, voice, *, gateway_identity=False, memory_id
         address = network["selected"]["address"]
         lan_started=time.time()
         lan_body=selected_voice_health(cfg,f"http://{address}:8710")
-        lan = voice_health(lan_body,cfg.tts_primary,cfg.tts_probe_interval_s)
+        lan = voice_health(lan_body,cfg.tts_primary,cfg.tts_probe_interval_s,cfg=cfg)
         try:advertisement=mdns_observation(address)
         except (OSError,ValueError,ImportError):advertisement=result("UNKNOWN","mDNS观察不可验证")
         discovery = result("READY" if lan["state"]==advertisement["state"]=="READY" else "DEGRADED",

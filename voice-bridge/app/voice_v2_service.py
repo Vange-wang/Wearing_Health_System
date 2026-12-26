@@ -9,6 +9,7 @@ from .voice_web_search import CheckedChat, needs_agent_check
 from .mimo_llm import DeepSeekVoiceLLM
 from .mimo_asr import MiMoBufferedASR
 from .turn_asr import TurnASR
+from .quick_speech import FixedAnswer, PromptBank, fixed_answer
 from .weather import WeatherRouteCandidate, OpenMeteoWeatherSearch
 from .pipeline import SEARCH_STARTED, StreamingPipeline, TimingRecord
 from .router import LIGHTWEIGHT
@@ -65,7 +66,7 @@ class TurnHistory(ConversationHistory):
 
 
 class VoiceV2Service:
-    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None, dialogue_tts=None):
+    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None, dialogue_tts=None, local_tts=None):
         # Exact classes, not user-controlled names or prompt-only policy.
         # Hermes and subclasses with arbitrary tool methods are rejected.
         if type(model) is not DeepSeekVoiceLLM:
@@ -76,11 +77,48 @@ class VoiceV2Service:
         self.web_search = web_search
         self.search_ack = search_ack
         self.dialogue_tts = dialogue_tts
+        self.local_tts = local_tts
+        from .config import BASE_DIR
+        self.prompts = PromptBank(BASE_DIR / "models" / "box3-prompts-v1")
+        if self.search_ack is None:
+            self.search_ack = self.prompts.clips.get("正在搜索。")
         self.store=TurnStore(TurnHistory(),limits)
         self.initialized=True
         self.recent_requests={}
         self.last_model_report={}
         self._answer_cleanup_tasks=set()
+        self._upload = None
+        self._closing_upload = None
+
+    def prepare_upload(self, turn, revision):
+        """Hide Edge setup under microphone upload only in cloud-only mode."""
+        if self._upload or (self._closing_upload and not self._closing_upload.done()):
+            return
+        engine = self._pick_dialogue_tts(False)
+        if getattr(engine, 'active_engine', None) != 'edge' or not hasattr(engine, 'open_preconnect'):
+            return
+        timing = TimingRecord()
+        timing.early_edge = timing.resources.task(engine.open_preconnect(), resource_result=True)
+        timer = asyncio.get_running_loop().call_later(2.5, self._expire_upload)
+        self._upload = (turn, revision, engine, timing, timer)
+
+    def _expire_upload(self):
+        if self._upload is not None:
+            _, _, _, timing, timer = self._upload
+            self._upload = None
+            timer.cancel()
+            self._closing_upload = asyncio.create_task(timing.resources.aclose())
+
+    def _claim_upload(self, turn, revision, engine):
+        if self._upload is not None:
+            owner, rev, prepared, timing, timer = self._upload
+            if owner is turn and rev == revision:
+                if engine is prepared:
+                    timer.cancel()
+                    self._upload = None
+                    return timing
+                self._expire_upload()
+        return TimingRecord()
 
     def health(self):
         from .voice_v2_health import snapshot
@@ -107,8 +145,11 @@ class VoiceV2Service:
             raise
 
     def _pick_dialogue_tts(self, ordinary_dialogue):
+        if self.local_tts is not None and self.local_tts.last_probe_ok is True:
+            return self.local_tts
         variant = self.dialogue_tts
-        if ordinary_dialogue and variant is not None and variant.last_probe_ok is True:
+        if (variant is not None and variant.last_probe_ok is True
+                and (ordinary_dialogue or self.tts.last_probe_ok is not True)):
             return variant
         return self.tts
 
@@ -130,7 +171,10 @@ class VoiceV2Service:
         weather_target = backend.weather_target(text) if self.weather else None
         weather_request = weather_target is not None
         write_request = is_write_request(text)
+        local_line = None if weather_request or write_request else fixed_answer(text)
         if write_request:backend=PendingAction(history)
+        elif local_line is not None:
+            backend = FixedAnswer(history, local_line)
         elif self.web_search and not weather_request and needs_agent_check(text):
             model.public_web_configured = True
             backend = CheckedChat(model)
@@ -143,13 +187,18 @@ class VoiceV2Service:
         ordinary_dialogue = not weather_request and not write_request and not isinstance(backend, CheckedChat)
         model.natural_dialogue_style = ordinary_dialogue
         selected_tts = self._pick_dialogue_tts(ordinary_dialogue)
+        if local_line and local_line in self.prompts.clips:
+            selected_tts = self.prompts
         backend=BoundedAnswer(backend)
         pipe=StreamingPipeline(None,backend,selected_tts,None,sentence_gap_ms=0,
                                max_frame_bytes=256*1024,tts_workers=2,queue_capacity=4,router=router,
                                smooth_dialogue=ordinary_dialogue,
                                comfort_text="正在搜索。", acknowledgements={"web_search": self.search_ack})
         self.outcome('answer','running')
-        timing=TimingRecord();timing.captions_enabled=True;timing.private_input=True
+        timing=self._claim_upload(turn,revision,selected_tts)
+        timing.captions_enabled=True;timing.private_input=True
+        if selected_tts is self.local_tts:
+            timing.fallback_tts = self.tts
         timing.search_ui = getattr(turn,"search_ui_revision",0) == revision
         timing.weather_search_ui = timing.search_ui and bool(weather_target) and weather_target != "?" and not write_request
         gen=pipe.run_text(text,timing)
@@ -202,6 +251,9 @@ class VoiceV2Service:
 
     async def close(self):
         self.initialized=False
+        self._expire_upload()
+        if self._closing_upload:
+            await asyncio.gather(self._closing_upload, return_exceptions=True)
         await self.store.close()
         pending=list(self.store.output_leases.values())
         if pending:

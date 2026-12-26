@@ -17,17 +17,56 @@ def _finite_number(value):
         return False
 
 
-def voice_health(body, primary, probe_interval, *, now=None):
+LOCAL_VOICES = ("piper",)
+
+
+def public_voice_expectation(path):
+    """Refresh public expectations only; never reload env/credential sources."""
+    import yaml
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("tts"), dict):
+        raise ValueError("public TTS configuration missing")
+    tts = data["tts"]
+    primary = tts.get("primary")
+    interval = tts.get("probe_interval_s", 300)
+    if primary not in ("edge", "mimo") or type(primary) is not str:
+        raise ValueError("public TTS primary invalid")
+    if type(interval) is not int or not 1 <= interval <= 86400:
+        raise ValueError("public TTS probe interval invalid")
+    v2 = data.get("voice_v2", {})
+    if not isinstance(v2, dict) or type(v2.get("enabled", False)) is not bool:
+        raise ValueError("public voice_v2 configuration invalid")
+    local = v2.get("local_voice", "off")
+    if local is False:  # PyYAML also reads an unquoted off as False.
+        local = "off"
+    if local not in ("off", *LOCAL_VOICES):
+        raise ValueError("public voice_v2 local voice invalid")
+    return primary, interval, v2.get("enabled", False), local
+
+
+def voice_health(body, primary, probe_interval, *, now=None, cfg=None):
     now = time.time() if now is None else now
     if not isinstance(body, dict):
         return result("UNKNOWN", "健康响应不可验证")
-    if body.get('protocol')=='voice-v2':
+    v2 = body.get('protocol') == 'voice-v2'
+    enabled = getattr(cfg, 'voice_v2_enabled', False) is True
+    if cfg is not None and enabled != v2:
+        return result('DEGRADED', '语音健康协议与配置不一致')
+    if v2:
         providers=body.get('providers')
         valid=isinstance(providers,dict) and all(isinstance(providers.get(k),dict) for k in ('asr','llm','tts'))
         if not valid:return result('UNKNOWN','v2健康字段缺失',protocol='voice-v2')
         ready=body.get('process_alive') is True and body.get('ready') is True and body.get('status')=='ok'
         ready=ready and all(providers[k].get('initialized') is True for k in ('asr','llm','tts'))
-        ready=ready and providers['tts'].get('last_probe_ok') is True and providers['tts'].get('active_engine')==primary
+        tts = providers['tts']
+        active = tts.get('active_engine')
+        local = getattr(cfg, 'voice_v2_local_voice', 'off')
+        if primary == 'edge' and enabled and local in LOCAL_VOICES and active == local:
+            primary = local
+        elif primary not in ('edge', 'mimo'):
+            return result('DEGRADED', 'v2语音引擎配置不可验证')
+        ready = ready and tts.get('last_probe_ok') is True and active == primary
+        ready = ready and tts.get('configured_primary', primary) == primary
         evidence=providers['tts'].get('last_probe_ts')
         fresh=(_finite_number(probe_interval) and probe_interval>0 and _finite_number(evidence)
                and 0<evidence<=now<=evidence+probe_interval+30)

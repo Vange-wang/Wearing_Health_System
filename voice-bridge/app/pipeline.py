@@ -449,7 +449,8 @@ class StreamingPipeline:
         preconn_state = None
         if response_route != HERMES and self.tts is not None and hasattr(self.tts, "open_preconnect"):
             preconn_state = {
-                "task": resources.task(self.tts.open_preconnect(), resource_result=True),
+                "task": getattr(timing, "early_edge", None) or resources.task(
+                    self.tts.open_preconnect(), resource_result=True),
                 "used": False,
                 "disabled": False,
                 "lock": asyncio.Lock(),
@@ -599,7 +600,21 @@ class StreamingPipeline:
             except Exception:
                 return None
 
-        async def _drain_stream(seg_iter, seq, kind, t0):
+        async def _audio_packets(stream, bounded):
+            # Keep the two attempts below the BOX response idle deadline.
+            # Exclude consumer backpressure from the provider's idle time.
+            while True:
+                try:
+                    if bounded:
+                        async with asyncio.timeout(7):
+                            packet = await anext(stream)
+                    else:
+                        packet = await anext(stream)
+                except StopAsyncIteration:
+                    break
+                yield packet
+
+        async def _drain_stream(seg_iter, seq, kind, t0, sentence, engine=None):
             """流式产帧到 frame_queue。返回 (seg_i, last_seg, emitted_any, completed)。
 
             emitted_any=False 表示首段未产出即失败，调用方可回退重合成。
@@ -610,9 +625,20 @@ class StreamingPipeline:
             emitted_any = False
             completed = True
             last_segment_ready = None
+            prosody = None
+            if (kind == "sentence" and captions_enabled and getattr(timing, "private_input", False)
+                    and getattr(engine or self.tts, "active_engine", None) == "edge"):
+                from .speech_prosody import SentenceProsody
+                prosody = SentenceProsody(sentence, self.max_frame_bytes)
             try:
                 async with aclosing(seg_iter) as stream:
-                    async for seg_wav in stream:
+                    bounded = (getattr(timing, "private_input", False)
+                               and getattr(engine or self.tts, "active_engine", None) == "edge")
+                    async for seg_wav in _audio_packets(aiter(stream), bounded):
+                        if prosody is not None:
+                            seg_wav = prosody.process(seg_wav)
+                            if seg_wav is None:
+                                continue
                         ready_at = time.perf_counter()
                         if last_segment_ready is not None:
                             gap_ms = round((ready_at - last_segment_ready) * 1000)
@@ -658,20 +684,41 @@ class StreamingPipeline:
                             logger.info("worker: 开始 TTS 合成 seq=%s kind=%s", seq, kind)
                             if preconn is not None:
                                 seg_i, last_seg, emitted, completed = await _drain_stream(
-                                    preconn.stream_synthesize(sentence), seq, kind, t0
+                                    preconn.stream_synthesize(sentence), seq, kind, t0, sentence
                                 )
                                 await _close_preconn(preconn, "used")
                                 if not emitted:
                                     logger.warning("预连接首句失败，回退用时建连重合成")
                                     seg_i, last_seg, _, completed = await _drain_stream(
-                                        self.tts.stream_synthesize(sentence), seq, kind, t0
+                                        self.tts.stream_synthesize(sentence), seq, kind, t0, sentence
                                     )
                                 elif not completed:
                                     delivery_failed[0] = True
                             else:
-                                seg_i, last_seg, _, completed = await _drain_stream(
-                                    self.tts.stream_synthesize(sentence), seq, kind, t0
+                                engine = self.tts
+                                fallback = getattr(timing, "fallback_tts", None)
+                                if fallback is not None and getattr(engine, "active_engine", None) == "piper":
+                                    from .local_voice import supports_text
+                                    if getattr(timing, "use_multilingual", False) or not supports_text(sentence):
+                                        # Stay in the same voice for the rest of this
+                                        # reply once a multilingual clause is found.
+                                        timing.use_multilingual = True
+                                        engine = fallback
+                                seg_i, last_seg, emitted, completed = await _drain_stream(
+                                    engine.stream_synthesize(sentence), seq, kind, t0, sentence, engine
                                 )
+                                # Only retry a completely unheard sentence. Partial
+                                # speech must never be replayed or marked complete.
+                                if (not emitted and kind == "sentence" and captions_enabled
+                                        and getattr(timing, "private_input", False)
+                                        and getattr(engine, "active_engine", None) == "edge"):
+                                    seg_i, last_seg, _, completed = await _drain_stream(
+                                        engine.stream_synthesize(sentence), seq, kind, t0, sentence, engine
+                                    )
+                                elif not emitted and fallback is not None and engine is not fallback:
+                                    seg_i, last_seg, _, completed = await _drain_stream(
+                                        fallback.stream_synthesize(sentence), seq, kind, t0, sentence, fallback
+                                    )
                             if not completed:
                                 delivery_failed[0] = True
                             logger.info("worker: TTS 合成完成 seq=%s seg_i=%s", seq, seg_i)

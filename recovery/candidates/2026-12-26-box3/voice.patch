@@ -1,0 +1,581 @@
+diff --git baseline/main/duplex_audio.c candidate/main/duplex_audio.c
+index c24546d..ee896ff 100644
+--- baseline/main/duplex_audio.c
++++ candidate/main/duplex_audio.c
+@@ -174,7 +174,7 @@ static bool run_vad(const int16_t *samples)
+ #endif
+ }
+ 
+-static void update_noise_floor(const int16_t *samples, size_t sample_count)
++static void update_noise_floor(const int16_t *samples, size_t sample_count, uint64_t *hint)
+ {
+     size_t offset = 0U;
+     process_lock();
+@@ -184,6 +184,9 @@ static void update_noise_floor(const int16_t *samples, size_t sample_count)
+     }
+     while (sample_count - offset >= DUPLEX_AUDIO_VAD_FRAME_SAMPLES) {
+         if (run_vad(samples + offset)) {
++            /* Under the processing mutex, reuse the existing VAD decision. */
++            if (hint && sample_count == DUPLEX_AUDIO_VAD_FRAME_SAMPLES)
++                *hint = s_state.noise_floor;
+             offset += DUPLEX_AUDIO_VAD_FRAME_SAMPLES;
+             continue;
+         }
+@@ -431,7 +434,7 @@ static size_t process_capture(const int16_t *samples,
+                               size_t frame_count,
+                               int16_t *output,
+                               size_t output_capacity,
+-                              bool hardware_reference)
++                              bool hardware_reference, uint64_t *hint)
+ {
+     size_t produced = 0U;
+     bool playing;
+@@ -451,7 +454,7 @@ static size_t process_capture(const int16_t *samples,
+             output[i] = hardware_reference ? samples[i * 2U] : stereo_to_mono(samples + (i * 2U));
+         }
+         if (!playing) {
+-            update_noise_floor(output, frame_count);
++            update_noise_floor(output, frame_count, hint);
+         }
+         return frame_count;
+     }
+@@ -471,7 +474,7 @@ static size_t process_capture(const int16_t *samples,
+             output[i] = hardware_reference ? samples[i * 2U] : stereo_to_mono(samples + (i * 2U));
+         }
+         if (!playing) {
+-            update_noise_floor(output, frame_count);
++            update_noise_floor(output, frame_count, hint);
+         }
+         return frame_count;
+     }
+@@ -561,13 +564,20 @@ static size_t process_capture(const int16_t *samples,
+ size_t duplex_audio_process_capture_stereo(const int16_t *samples, size_t frames,
+                                            int16_t *output, size_t capacity)
+ {
+-    return process_capture(samples, frames, output, capacity, false);
++    return process_capture(samples, frames, output, capacity, false, NULL);
+ }
+ 
+ size_t duplex_audio_process_capture_mic_ref(const int16_t *samples, size_t frames,
+                                            int16_t *output, size_t capacity)
+ {
+-    return process_capture(samples, frames, output, capacity, true);
++    return process_capture(samples, frames, output, capacity, true, NULL);
++}
++
++size_t duplex_audio_direct_hint(const int16_t *samples, size_t frames,
++                                int16_t *output, size_t capacity, uint64_t *hint)
++{
++    if (hint) *hint = 0;
++    return process_capture(samples, frames, output, capacity, true, hint);
+ }
+ 
+ bool duplex_audio_take_near_speech(uint32_t *generation)
+diff --git baseline/main/duplex_audio.h candidate/main/duplex_audio.h
+index 2d36705..befe5e5 100644
+--- baseline/main/duplex_audio.h
++++ candidate/main/duplex_audio.h
+@@ -48,6 +48,12 @@ size_t duplex_audio_process_capture_mic_ref(const int16_t *samples,
+                                            size_t frame_count,
+                                            int16_t *output,
+                                            size_t output_capacity);
++/* Existing VAD speech decision: snapshot of the ambient sum of squares
++ * for one direct 160-sample read. Even silent background measures >= 1.
++ * Zero means unavailable or no speech. */
++size_t duplex_audio_direct_hint(const int16_t *pairs, size_t frames,
++                                int16_t *output, size_t capacity,
++                                uint64_t *speech_floor);
+ bool duplex_audio_take_near_speech(uint32_t *generation);
+ bool duplex_audio_take_barge_in(uint32_t *generation);
+ void duplex_audio_capture_gap(void);
+diff --git baseline/main/voice_agent.c candidate/main/voice_agent.c
+index b11538d..27e769a 100644
+--- baseline/main/voice_agent.c
++++ candidate/main/voice_agent.c
+@@ -133,6 +133,10 @@ static const mic4_layout_t s_mic_layout={.mic1=1,.mic2=3,.reference=0,.unused=2,
+ static const bool s_hardware_reference_enabled=true;
+ static int16_t s_wake_frame[WAKE_ENGINE_FRAME_SAMPLES];
+ static size_t s_wake_frame_count = 0;
++_Static_assert(WAKE_ENGINE_FRAME_SAMPLES == 160U &&
++               DUPLEX_AUDIO_VAD_FRAME_SAMPLES == WAKE_ENGINE_FRAME_SAMPLES,
++               "Ambient sum and wake gate require the same 10 ms window");
++static uint64_t s_partial_floor;
+ static volatile bool s_voice_tasks_ready = false;
+ static volatile bool s_capture_fault = false;
+ static volatile bool s_voice_tasks_created = false;
+@@ -1548,10 +1552,11 @@ static void voice_wake_diag_log(void)
+         (unsigned long)w.valid,(unsigned long)w.available,(unsigned long)w.state,(unsigned long)w.mode,(unsigned long)w.generation,(unsigned long)w.pending,(unsigned long)w.ack_pending,(unsigned long)w.cancelled,
+         (unsigned long)w.frames,(unsigned long)w.detect_calls,(unsigned long)w.model_hits,(unsigned long)w.sample_low,(unsigned long)xTaskGetTickCount(),(unsigned long)VD_GET(frame_tick),
+         service_origin_ready()?1U:0U,s_origin_cancel_requested?1U:0U,s_v2_registered?1U:0U,s_v2_output_active?1U:0U,s_capture_fault?1U:0U,s_voice_tasks_ready?1U:0U,audio_session_capture_active()?1U:0U);
+-    ESP_LOGI(TAG,"wakediag:io begin=%lu returned=%lu ok=%lu error=%lu read_rc=%ld read_tick=%lu phase=%lu slot0=%lu slot1=%lu slot2=%lu slot3=%lu talk=%lu talk_phase=%lu origin_reject=%lu ack_pcm=%lu ack_done=%lu turn=%lu recovery=%lu",
++    ESP_LOGI(TAG,"wakediag:io begin=%lu returned=%lu ok=%lu error=%lu read_rc=%ld read_tick=%lu phase=%lu slot0=%lu slot1=%lu slot2=%lu slot3=%lu talk=%lu talk_phase=%lu origin_reject=%lu ack_pcm=%lu ack_done=%lu turn=%lu recovery=%lu voiced=%lu soft=%lu",
+         (unsigned long)VD_GET(read_begin),(unsigned long)VD_GET(read_return),(unsigned long)VD_GET(read_ok),(unsigned long)VD_GET(read_error),(long)(int32_t)VD_GET(read_rc),(unsigned long)VD_GET(read_tick),(unsigned long)VD_GET(read_phase),
+         (unsigned long)VD_GET(slot0),(unsigned long)VD_GET(slot1),(unsigned long)VD_GET(slot2),(unsigned long)VD_GET(slot3),(unsigned long)VD_GET(talk_loops),(unsigned long)VD_GET(talk_phase),(unsigned long)VD_GET(origin_reject),
+-        (unsigned long)VD_GET(ack_pcm),(unsigned long)VD_GET(ack_done),(unsigned long)VD_GET(turn_begin),(unsigned long)VD_GET(recovery));
++        (unsigned long)VD_GET(ack_pcm),(unsigned long)VD_GET(ack_done),(unsigned long)VD_GET(turn_begin),(unsigned long)VD_GET(recovery),
++        (unsigned long)w.voiced_frames,(unsigned long)w.soft_starts);
+ }
+ #else
+ #define voice_wake_diag_log() ((void)0)
+@@ -1639,18 +1644,23 @@ static void flush_wake_hold(uint32_t generation)
+     }
+ }
+ 
+-static void start_wake_ack_if_ready(void)
++/* Both the capture and the binding task may attempt dispatch. Only the
++ * winner of take_ack_request owns either notification or retirement. */
++static bool start_wake_ack_if_ready(void)
+ {
+-    if(!service_origin_ready())return;
+     uint32_t generation = 0;
+-    if (!wake_engine_take_ack_request(&generation)) {
+-        return;
+-    }
+-    if (s_ack_task_handle != NULL) {
+-        (void)xTaskNotify(s_ack_task_handle, generation,
+-                          eSetValueWithOverwrite);
+-        return;
++    if (!wake_engine_take_ack_request(&generation)) return true;
++    if (!service_origin_ready() ||
++        (s_ack_task_handle != NULL &&
++         xTaskNotify(s_ack_task_handle, generation, eSetValueWithOverwrite) != pdPASS)) {
++        /* TRIGGERED is one-shot. A later same-origin renewal will not
++         * replay it. Stop just this pending capture; the talk owner closes
++         * its prepared transport and retires the generation before sleeping. */
++        (void)audio_session_stop_capture(generation);
++        notify_talk_task();
++        return false;
+     }
++    if (s_ack_task_handle != NULL) return true;
+     if (wake_engine_ack_complete(generation)) {
+         ESP_LOGW(TAG,
+                  "wake:ack_task_unavailable generation=%u fallback=wait_speech",
+@@ -1661,6 +1671,7 @@ static void start_wake_ack_if_ready(void)
+         }
+         notify_talk_task();
+     }
++    return true;
+ }
+ 
+ static void handle_wake_control(void)
+@@ -1801,6 +1812,7 @@ static void capture_task(void *arg)
+             ESP_LOGI(TAG,"capture:recovered fresh_aec=1 complete_read=1 old_round_cancelled=1");
+         }
+         size_t frames = capture_bytes / (CHANNELS * sizeof(int16_t));
++        uint64_t direct_floor = 0;
+         if (duplex_capture) {
+             frames = duplex_audio_process_capture_mic_ref(
+                 s_capture_stereo, frames, s_capture_mono,
+@@ -1812,9 +1824,9 @@ static void capture_task(void *arg)
+         } else {
+             /* Keep the actual ambient baseline populated before playback.
+              * The idle branch passes PCM through and learns non-speech only. */
+-            frames = duplex_audio_process_capture_mic_ref(
++            frames = duplex_audio_direct_hint(
+                 s_capture_stereo, frames, s_capture_mono,
+-                sizeof(s_capture_mono) / sizeof(s_capture_mono[0]));
++                sizeof(s_capture_mono) / sizeof(s_capture_mono[0]), &direct_floor);
+         }
+         v2_tail_observe(s_capture_stereo,s_capture_mono,frames);
+         uint32_t generation = audio_session_capture_generation();
+@@ -1825,14 +1837,23 @@ static void capture_task(void *arg)
+                 wake_engine_note_capture_samples(generation, frames);
+             }
+         } else {
++            /* Only complete direct reads carry a label. If the frame
++             * straddles reads both labels must agree. Use the higher floor. */
++            if (frames != WAKE_ENGINE_FRAME_SAMPLES) direct_floor = 0;
++            uint64_t floor_sum = direct_floor;
++            if (s_wake_frame_count) {
++                if (!s_partial_floor) floor_sum = 0;
++                else if (floor_sum && s_partial_floor > floor_sum) floor_sum = s_partial_floor;
++            }
++            s_partial_floor = s_wake_frame_count ? direct_floor : 0;
+             for (size_t i = 0; i < frames; ++i) {
+                 s_wake_frame[s_wake_frame_count++] = s_capture_mono[i];
+                 if (s_wake_frame_count != WAKE_ENGINE_FRAME_SAMPLES) {
+                     continue;
+                 }
+                 VD_SET(frame_tick,xTaskGetTickCount());
+-                wake_engine_frame_route_t route = wake_engine_process_frame(
+-                    s_wake_frame, WAKE_ENGINE_FRAME_SAMPLES);
++                wake_engine_frame_route_t route = wake_engine_process_frame_hint(
++                    s_wake_frame, WAKE_ENGINE_FRAME_SAMPLES, floor_sum != 0, floor_sum);
+                 s_wake_frame_count = 0;
+                 prepare_wake_capture_if_ready();
+                 generation = wake_engine_generation();
+@@ -1906,8 +1927,7 @@ static void talk_task(void *arg)
+                 if (s_capture_task_handle != NULL) {
+                     xTaskNotifyGive(s_capture_task_handle);
+                 }
+-                start_wake_ack_if_ready();
+-                v2_preconnect(wake_generation);
++                if (start_wake_ack_if_ready()) v2_preconnect(wake_generation);
+             } else {
+                 audio_session_complete_capture(wake_generation);
+             }
+diff --git baseline/main/wake_engine.c candidate/main/wake_engine.c
+index 2ee869d..afb8b66 100644
+--- baseline/main/wake_engine.c
++++ candidate/main/wake_engine.c
+@@ -18,6 +18,10 @@
+ #define TAIL_CONFIRM_LOW_FRAMES 8U
+ #define TAIL_CONFIRM_MAX_FRAMES 30U
+ #define FIRST_SPEECH_FRAMES 10U
++#define RECENT_MASK ((1U << FIRST_SPEECH_FRAMES) - 1U)
++_Static_assert(FIRST_SPEECH_FRAMES == 10U && FIRST_SPEECH_FRAMES <= TAIL_CONFIRM_MAX_FRAMES,
++               "Last 10 frames of the 30-frame deadline");
++_Static_assert(WAKE_ENGINE_FRAME_SAMPLES == 160U, "10 ms frame required");
+ #define UPLOAD_PRE_ROLL_SAMPLES 3200U
+ #define NO_SPEECH_SAMPLES 960000U
+ #define END_LOW_FRAMES 8U
+@@ -43,6 +47,12 @@ typedef struct {
+     bool ack_completion_pending;
+     uint32_t tail_low_frames;
+     uint32_t tail_total_frames;
++    uint32_t tail_quiet_mask;
++    bool after_ack;
++    bool retry_wake, repeated_ack;
++    uint32_t retry_remaining, retry_quiet;
++    uint32_t voice_bits, rise_bits, strong_bits;
++    uint64_t previous_energy;
+     uint32_t first_speech_frames;
+     uint32_t wait_samples;
+     bool stop_pending;
+@@ -80,6 +90,7 @@ static uint64_t next_pending_ticket_locked(void)
+ #endif
+ #ifdef VOICE_WAKE_DIAGNOSTICS
+ static uint32_t s_diag_frames,s_diag_detect_calls,s_diag_model_hits;
++static uint32_t s_diag_voiced_frames,s_diag_soft_starts;
+ #define WDIAG_INC(x) ((void)__atomic_fetch_add(&(x),1U,__ATOMIC_RELAXED))
+ #else
+ #define WDIAG_INC(x) ((void)0)
+@@ -130,6 +141,8 @@ static model_iface_data_t *s_wakenet_data;
+ static int16_t *s_wakenet_input;
+ static size_t s_wakenet_chunk_samples;
+ static size_t s_wakenet_input_count;
++/* Only the PCM producer touches partial model samples during retry. */
++static bool s_retry_inflight, s_retry_erase;
+ 
+ static void state_lock(void)
+ {
+@@ -200,9 +213,8 @@ static void clear_pre_roll(void)
+     pre_roll_unlock();
+ }
+ 
+-static void append_pre_roll(const int16_t *samples, size_t sample_count)
++static void append_pre_roll_locked(const int16_t *samples, size_t sample_count)
+ {
+-    pre_roll_lock();
+     for (size_t i = 0; i < sample_count; ++i) {
+         if (s_pre_count == WAKE_ENGINE_PRE_ROLL_SAMPLES) {
+             s_pre_read = (s_pre_read + 1U) % WAKE_ENGINE_PRE_ROLL_SAMPLES;
+@@ -212,6 +224,12 @@ static void append_pre_roll(const int16_t *samples, size_t sample_count)
+         s_pre_write = (s_pre_write + 1U) % WAKE_ENGINE_PRE_ROLL_SAMPLES;
+         s_pre_count++;
+     }
++}
++
++static void append_pre_roll(const int16_t *samples, size_t sample_count)
++{
++    pre_roll_lock();
++    append_pre_roll_locked(samples, sample_count);
+     pre_roll_unlock();
+ }
+ 
+@@ -293,14 +311,20 @@ static void account_upload_samples(size_t sample_count)
+     state_unlock();
+ }
+ 
+-static bool speech_above_threshold(const int16_t *samples, size_t sample_count,
+-                                   int threshold)
++static uint64_t frame_energy(const int16_t *samples, size_t sample_count)
+ {
+     uint64_t energy = 0;
+     for (size_t i = 0; i < sample_count; ++i) {
+         int32_t sample = samples[i];
+         energy += (uint64_t)(sample * sample);
+     }
++    return energy;
++}
++
++static bool speech_above_threshold(const int16_t *samples, size_t sample_count,
++                                   int threshold)
++{
++    uint64_t energy = frame_energy(samples, sample_count);
+     uint64_t threshold_energy =
+         (uint64_t)threshold * threshold * sample_count;
+     return energy >= threshold_energy;
+@@ -519,6 +543,12 @@ bool wake_engine_available(void)
+ 
+ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+                                                      size_t sample_count)
++{
++    return wake_engine_process_frame_hint(samples, sample_count, false, 0);
++}
++
++wake_engine_frame_route_t wake_engine_process_frame_hint(
++    const int16_t *samples, size_t sample_count, bool voiced, uint64_t noise_sum)
+ {
+     if (samples == NULL || sample_count != WAKE_ENGINE_FRAME_SAMPLES ||
+         !wake_engine_available()) {
+@@ -548,6 +578,18 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+         return key_handover?WAKE_ENGINE_ROUTE_MAIN:WAKE_ENGINE_ROUTE_DROP;
+     }
+     wake_engine_state_t state = s_state.state;
++    const uint32_t owner = s_state.generation;
++    bool retry = state == WAKE_ENGINE_STATE_WAIT_SPEECH && !s_state.begin_pending &&
++                 !s_state.cancel_round && !s_state.ack_protected && !s_state.ack_completion_pending &&
++                 ((!owner && s_state.retry_wake && s_state.wait_samples >= 32000U) ||
++                  (owner && s_state.after_ack && !s_state.repeated_ack && s_state.wait_samples >= 96000U));
++#ifndef WAKE_ENGINE_HOST_TEST
++    if (retry) s_retry_inflight = true;
++#endif
++    bool listen = retry && !s_state.retry_remaining;
++    /* Reserve the old playback append before publishing WAIT. Copy after
++     * dropping state. Never acquire state while holding the pre-roll lock. */
++    if (state == WAKE_ENGINE_STATE_PLAYING) pre_roll_lock();
+     state_unlock();
+ 
+     WDIAG_INC(s_diag_frames);
+@@ -566,8 +608,11 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+             s_state.ack_pending = false;
+             s_state.tail_low_frames = 0;
+             s_state.tail_total_frames = 0;
++            s_state.tail_quiet_mask = 0;
+             s_state.first_speech_frames = 0;
+             s_state.wait_samples = 0;
++            s_state.repeated_ack = false;
++            s_state.retry_remaining = 0;
+             s_state.events |= WAKE_ENGINE_EVENT_MODEL_HIT;
+             state_unlock();
+             clear_pre_roll();
+@@ -587,12 +632,19 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+         if (s_state.state == WAKE_ENGINE_STATE_WAKE_TAIL_CONFIRM &&
+             s_state.mode == WAKE_ENGINE_MODE_WAKE) {
+             s_state.tail_total_frames++;
++            s_state.tail_quiet_mask = ((s_state.tail_quiet_mask << 1) |
++                                       (uint32_t)below_tail_threshold) & RECENT_MASK;
+             if (below_tail_threshold) {
+                 s_state.tail_low_frames++;
+             } else {
+                 s_state.tail_low_frames = 0;
+             }
+-            if (s_state.tail_low_frames >= TAIL_CONFIRM_LOW_FRAMES) {
++            /* Only at the old reject boundary: allow a single interrupted
++             * silence (9/10 low, final 4 quiet). No extended ACK wait. */
++            uint32_t gaps = RECENT_MASK ^ s_state.tail_quiet_mask;
++            bool settling = s_state.tail_total_frames == TAIL_CONFIRM_MAX_FRAMES &&
++                            s_state.tail_low_frames >= 4U && (gaps & (gaps - 1U)) == 0;
++            if (s_state.tail_low_frames >= TAIL_CONFIRM_LOW_FRAMES || settling) {
+                 s_state.state = WAKE_ENGINE_STATE_ACK_PLAYING;
+                 s_state.ack_protected = true;
+                 s_state.ack_completion_pending = false;
+@@ -631,7 +683,8 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+     }
+ 
+     if (state == WAKE_ENGINE_STATE_PLAYING) {
+-        append_pre_roll(samples, sample_count);
++        append_pre_roll_locked(samples, sample_count);
++        pre_roll_unlock();
+         return WAKE_ENGINE_ROUTE_DROP;
+     }
+ 
+@@ -765,19 +818,62 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+     }
+ 
+     append_pre_roll(samples, sample_count);
+-    bool above = speech_above_threshold(samples, sample_count,
+-                                        SPEECH_THRESHOLD);
++    const uint64_t energy = frame_energy(samples, sample_count);
++    bool above = energy >= SPEECH_THRESHOLD * SPEECH_THRESHOLD * sample_count;
++    /* A failed pre-play round must not suppress the wake model for 60 s.
++     * Follow-up speech keeps priority. No inference on a strong frame.
++     * A still-pending capture can reuse its ACK once, never its upload. */
++    bool retry_hit = listen && !above && detector_hit(samples, sample_count);
++#ifndef WAKE_ENGINE_HOST_TEST
++    /* Never splice disjoint raw fragments across higher-energy input. */
++    if (retry && above) s_wakenet_input_count = 0;
++#endif
+     bool started = false;
+     bool timed_out = false;
+     state_lock();
+-    if (s_state.state == WAKE_ENGINE_STATE_WAIT_SPEECH) {
++#ifndef WAKE_ENGINE_HOST_TEST
++    if (retry) {
++        s_retry_inflight = false;
++        if (s_retry_erase) {
++            s_wakenet_input_count = 0;
++            memset(s_wakenet_input, 0, s_wakenet_chunk_samples * sizeof(int16_t));
++            s_retry_erase = false;
++        }
++    }
++#endif
++    if (s_state.state == WAKE_ENGINE_STATE_WAIT_SPEECH && s_state.generation == owner) {
+         s_state.wait_samples += (uint32_t)sample_count;
+         if (above) {
+             s_state.first_speech_frames++;
+         } else {
+             s_state.first_speech_frames = 0;
+         }
+-        if (s_state.first_speech_frames >= FIRST_SPEECH_FRAMES) {
++        bool start = s_state.first_speech_frames >= FIRST_SPEECH_FRAMES;
++        /* Only the first six seconds after a protected ACK, never automatic
++         * follow-ups. Decay alone is not speech. Require two rises or a strong gap.
++         * The original strong path always wins on its original frame. */
++        if (!start && s_state.after_ack && s_state.wait_samples <= 96000U) {
++            if (voiced && noise_sum) WDIAG_INC(s_diag_voiced_frames);
++            bool good = voiced && noise_sum && noise_sum <= 130U * 130U * sample_count &&
++                        energy >= 260U * 260U * sample_count && energy >= noise_sum * 9U;
++            uint64_t prev = s_state.previous_energy;
++            bool rise = good && prev && energy * 2U >= prev * 3U;
++            s_state.previous_energy = good ? energy : 0;
++            s_state.voice_bits = ((s_state.voice_bits << 1) | good) & RECENT_MASK;
++            s_state.rise_bits = ((s_state.rise_bits << 1) | rise) & 0x1ffU;
++            s_state.strong_bits = ((s_state.strong_bits << 1) | (above && good)) & RECENT_MASK;
++            uint32_t gaps = s_state.voice_bits ^ RECENT_MASK;
++            uint32_t rises = s_state.rise_bits;
++            bool renewed = (rises & 0x1fU) && (rises & (rises - 1U));
++            start = good && s_state.wait_samples >= FIRST_SPEECH_FRAMES * sample_count &&
++                    (gaps & (gaps - 1U)) == 0 && (renewed ||
++                    (s_state.strong_bits == s_state.voice_bits && (gaps & 0x1feU)));
++        }
++        if (start) {
++            if (s_state.first_speech_frames < FIRST_SPEECH_FRAMES)
++                WDIAG_INC(s_diag_soft_starts);
++            s_state.after_ack = false;
++            s_state.retry_wake = false;
+             s_state.state = WAKE_ENGINE_STATE_UPLOADING;
+             if (s_state.generation == 0U) {
+                 s_state.begin_pending = true;
+@@ -789,6 +885,7 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+             started = true;
+         } else if (s_state.wait_samples >= NO_SPEECH_SAMPLES) {
+             s_state.state = WAKE_ENGINE_STATE_IDLE;
++            s_state.retry_wake = false;
+             s_state.mode = WAKE_ENGINE_MODE_NONE;
+             s_state.events |= WAKE_ENGINE_EVENT_NO_SPEECH_TIMEOUT |
+                               WAKE_ENGINE_EVENT_SESSION_TIMEOUT;
+@@ -799,6 +896,42 @@ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+                 s_state.stop_cancel_round = false;
+             }
+             timed_out = true;
++        } else if (retry && !s_state.cancel_round && !s_state.begin_pending) {
++            /* Keep tracking the normal 100 ms gate during a retry tail.
++             * No capture, lease, ACK or timer reset on a tentative hit. */
++            if (retry_hit) {
++                WDIAG_INC(s_diag_model_hits);
++                s_state.events |= WAKE_ENGINE_EVENT_MODEL_HIT;
++                s_state.retry_remaining = TAIL_CONFIRM_MAX_FRAMES;
++                s_state.retry_quiet = 0;
++            } else if (s_state.retry_remaining) {
++                s_state.retry_remaining--;
++                const unsigned low = SPEECH_THRESHOLD / 3;
++                s_state.retry_quiet = energy < low * low * sample_count ?
++                                      s_state.retry_quiet + 1U : 0;
++                if (s_state.retry_quiet >= TAIL_CONFIRM_LOW_FRAMES) {
++                    /* Preserve the confirmed quiet tail, not the retry
++                     * keyword. A following ACK overlap keeps its onset. */
++                    pre_roll_lock();
++                    size_t keep = TAIL_CONFIRM_LOW_FRAMES * WAKE_ENGINE_FRAME_SAMPLES;
++                    if (s_pre_count > keep) {
++                        s_pre_read = (s_pre_read + s_pre_count - keep) % WAKE_ENGINE_PRE_ROLL_SAMPLES;
++                        s_pre_count = keep;
++                    }
++                    pre_roll_unlock();
++                    s_state.retry_wake = false;
++                    s_state.retry_remaining = 0;
++                    s_state.state = WAKE_ENGINE_STATE_ACK_PLAYING;
++                    s_state.ack_pending = s_state.ack_protected = true;
++                    if (owner) {
++                        s_state.repeated_ack = true;
++                    } else {
++                        s_state.begin_pending = true;
++                        s_state.pending_ticket = next_pending_ticket_locked();
++                    }
++                    s_state.events |= WAKE_ENGINE_EVENT_TRIGGERED;
++                }
++            }
+         }
+     }
+     state_unlock();
+@@ -963,6 +1096,9 @@ bool wake_engine_ack_complete(uint32_t generation)
+         empty = !s_state.ack_speech_detected &&
+                 s_state.state == WAKE_ENGINE_STATE_ACK_PLAYING;
+         if (empty) {
++            s_state.after_ack = true;
++            s_state.voice_bits = s_state.rise_bits = s_state.strong_bits = 0;
++            s_state.previous_energy = 0;
+             s_state.state = WAKE_ENGINE_STATE_WAIT_SPEECH;
+             s_state.first_speech_frames = 0;
+             s_state.wait_samples = 0;
+@@ -1136,14 +1272,22 @@ bool wake_engine_finish_round(uint32_t generation, bool keep_session)
+         const bool rearm = keep_session &&
+                            s_state.mode == WAKE_ENGINE_MODE_WAKE;
+ #ifndef WAKE_ENGINE_HOST_TEST
+-        s_wakenet_input_count = 0;
+-        if (s_wakenet_input != NULL) {
+-            memset(s_wakenet_input, 0,
+-                   s_wakenet_chunk_samples * sizeof(int16_t));
++        if (s_retry_inflight) {
++            s_retry_erase = true;
++        } else if (s_wakenet_input != NULL) {
++            s_wakenet_input_count = 0;
++            memset(s_wakenet_input, 0, s_wakenet_chunk_samples * sizeof(int16_t));
+         }
+ #endif
++        bool retry = rearm && s_state.state != WAKE_ENGINE_STATE_PLAYING;
++        /* Do not publish the next capture until all old data is gone.
++         * No buffer owner acquires the state mutex while holding a buffer. */
++        clear_pre_roll();
++        clear_hold();
++        clear_backlog();
+         memset(&s_state, 0, sizeof(s_state));
+         if (rearm) {
++            s_state.retry_wake = retry;
+             s_state.state = WAKE_ENGINE_STATE_WAIT_SPEECH;
+             s_state.mode = WAKE_ENGINE_MODE_WAKE;
+             s_state.events = WAKE_ENGINE_EVENT_SESSION_REARMED;
+@@ -1151,11 +1295,6 @@ bool wake_engine_finish_round(uint32_t generation, bool keep_session)
+         finished = true;
+     }
+     state_unlock();
+-    if (finished) {
+-        clear_pre_roll();
+-        clear_hold();
+-        clear_backlog();
+-    }
+     return finished;
+ }
+ 
+@@ -1424,6 +1563,8 @@ bool wake_engine_diag_snapshot(wake_engine_diag_t *out)
+     memset(out,0,sizeof(*out));
+     out->available=wake_engine_available()?1U:0U;
+     out->frames=__atomic_load_n(&s_diag_frames,__ATOMIC_RELAXED);
++    out->voiced_frames=__atomic_load_n(&s_diag_voiced_frames,__ATOMIC_RELAXED);
++    out->soft_starts=__atomic_load_n(&s_diag_soft_starts,__ATOMIC_RELAXED);
+     out->detect_calls=__atomic_load_n(&s_diag_detect_calls,__ATOMIC_RELAXED);
+     out->model_hits=__atomic_load_n(&s_diag_model_hits,__ATOMIC_RELAXED);
+ #ifndef WAKE_ENGINE_HOST_TEST
+diff --git baseline/main/wake_engine.h candidate/main/wake_engine.h
+index d80cec0..b407256 100644
+--- baseline/main/wake_engine.h
++++ candidate/main/wake_engine.h
+@@ -80,6 +80,8 @@ bool wake_engine_init_for_test(wake_engine_test_detector_t detector,
+ 
+ wake_engine_frame_route_t wake_engine_process_frame(const int16_t *samples,
+                                                      size_t sample_count);
++wake_engine_frame_route_t wake_engine_process_frame_hint(
++    const int16_t *samples, size_t sample_count, bool voiced, uint64_t noise_sum);
+ wake_engine_state_t wake_engine_state(void);
+ wake_engine_trigger_mode_t wake_engine_trigger_mode(void);
+ uint32_t wake_engine_generation(void);
+@@ -141,7 +143,7 @@ bool wake_engine_cancel_unbound(uint64_t ticket);
+ #ifdef VOICE_WAKE_DIAGNOSTICS
+ typedef struct {
+     uint32_t valid,available,state,mode,generation,pending,ack_pending,cancelled;
+-    uint32_t frames,detect_calls,model_hits,sample_low;
++    uint32_t frames,detect_calls,model_hits,sample_low,voiced_frames,soft_starts;
+ } wake_engine_diag_t;
+ bool wake_engine_diag_snapshot(wake_engine_diag_t *out);
+ #endif

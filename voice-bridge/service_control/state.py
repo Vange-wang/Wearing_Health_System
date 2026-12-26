@@ -7,6 +7,8 @@ from pathlib import Path
 import time
 import uuid
 
+from .checks import LOCAL_VOICES, public_voice_expectation
+
 STATES = frozenset({"CHECKING", "STARTING", "READY", "DEGRADED", "FAILED", "CONFLICT", "UNKNOWN", "STOPPED", "WAIT_NETWORK"})
 CORE_MAX_AGE = 10
 COMPONENT_MAX_AGE = 90
@@ -89,6 +91,8 @@ class SnapshotReader:
                     raise ValueError('READY readiness components missing or contradictory')
             voice=components.get('voice')
             v2=isinstance(voice,dict) and voice.get('protocol')=='voice-v2'
+            if isinstance(voice, dict) and not v2 and 'v2_readiness' in voice:
+                raise ValueError('V2 readiness evidence without V2 protocol')
             if v2:
                 evidence=voice.get('v2_readiness')
                 if voice.get('state')=='READY':
@@ -96,7 +100,19 @@ class SnapshotReader:
                         raise ValueError('READY v2 initialization evidence missing')
                     if any(evidence.get(key) is not True for key in ('asr_initialized','llm_initialized','tts_initialized','tts_probe_ok')):
                         raise ValueError('READY v2 initialization evidence invalid')
-                    if evidence.get('configured_primary') not in ('edge','mimo') or evidence.get('active_engine')!=evidence['configured_primary']:
+                    engine = evidence.get('configured_primary')
+                    if engine in LOCAL_VOICES:
+                        # The snapshot cannot authorize its own optional engine.
+                        try:
+                            primary, _, enabled, local = public_voice_expectation(
+                                Path(self.project) / 'voice-bridge' / 'config.yaml')
+                        except Exception:
+                            raise ValueError('READY local voice configuration unavailable') from None
+                        if primary != 'edge' or not enabled or local != engine:
+                            raise ValueError('READY local voice configuration changed')
+                    elif engine not in ('edge', 'mimo'):
+                        raise ValueError('READY v2 TTS engine evidence invalid')
+                    if evidence.get('active_engine') != engine:
                         raise ValueError('READY v2 TTS engine evidence invalid')
             if isinstance(voice,dict) and voice.get('state')=='READY' and 'tts' not in voice:
                 raise ValueError('READY voice TTS evidence missing')
@@ -129,6 +145,12 @@ class SnapshotReader:
                             or not tts['configured_primary'] or not tts['active_engine']
                             or tts['configured_primary'] != tts['active_engine']):
                         raise ValueError('TTS snapshot readiness contradicts probe/engine')
+                    if claims_ready:
+                        if v2 and name == 'voice':
+                            if tts['active_engine'] != evidence['active_engine']:
+                                raise ValueError('READY v2 TTS evidence contradicts snapshot')
+                        elif tts['active_engine'] not in ('edge', 'mimo', 'piper'):
+                            raise ValueError('READY TTS engine unrecognized')
                     period,expiry=tts['probe_interval_s'],tts['probe_expires_at']
                     if period is not None and (type(period) not in (int,float) or not _finite_number(period) or period<=0):
                         raise ValueError('invalid TTS probe interval')

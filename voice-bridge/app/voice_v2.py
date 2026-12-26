@@ -50,6 +50,13 @@ def apply_prior_events(request,store,session,number):
     values=request.headers.getlist('x-voice-prior-events')
     if not values:return
     if len(values)!=1 or len(values[0])>1024:raise TurnError('invalid_prior_events',400)
+    # BOX sends the same header on each segment. The previous turn may
+    # already have been forgotten after the first segment took ownership.
+    digest=hashlib.sha256(values[0].encode('latin-1')).digest()
+    turn=store.turn
+    if (turn is not None and turn.active and turn.session==session and turn.number==number
+            and turn.prior_receipt_digest==digest):
+        return digest
     data=json.loads(values[0])
     if not isinstance(data,dict) or set(data)!={'session','turn','revision','events'}:raise TurnError('invalid_prior_events',400)
     if data['session']!=session or type(data['turn']) is not int or data['turn']!=number-1:raise TurnError('prior_event_owner',400)
@@ -59,6 +66,7 @@ def apply_prior_events(request,store,session,number):
         if not isinstance(event,dict) or set(event)-{'seq','kind','frames','completion','tx','generation'}:raise TurnError('invalid_prior_events',400)
         if event.get('kind') not in ('play_started','play_finished','interrupted'):raise TurnError('invalid_prior_events',400)
         store.event(session,data['turn'],data['revision'],event['seq'],event['kind'],event.get('frames',0),event.get('completion'),event.get('tx'),event.get('generation'),prior=True)
+    return digest
 
 
 def make_router(resolve):
@@ -81,6 +89,12 @@ def make_router(resolve):
             turn.search_ui_revision=revision
         async def body():
             task=asyncio.current_task()
+            # ASGI may start this iterator after a continuation owns the turn.
+            # A late iterator must neither occupy capacity nor cancel its owner.
+            if not store.current(turn,revision):
+                reason = turn.failure if turn is store.turn and turn.revision == revision else 'stale_revision'
+                yield packet(b'X',json.dumps({'error':reason or 'retired'}).encode())
+                return
             if len(store.outputs)>=2:
                 store.retire(turn,'output_capacity')
                 yield packet(b'X',b'{"error":"output_capacity"}')
@@ -104,13 +118,13 @@ def make_router(resolve):
                     turn.generated=True
                     yield packet(b'D',json.dumps({'frames':turn.frame_count}).encode())
             except TurnError as exc:
-                if store.current(turn,revision):store.retire(turn,exc.code)
+                if store.current(turn,revision):store.retire(turn,exc.code,failed_output=True)
                 yield packet(b'X',json.dumps({'error':exc.code}).encode())
             except asyncio.CancelledError:
                 raise
             except Exception:
                 if store.current(turn,revision):
-                    store.retire(turn,'candidate_failed')
+                    store.retire(turn,'candidate_failed',failed_output=True)
                     yield packet(b'X',b'{"error":"candidate_failed"}')
             finally:
                 if turn.candidate is task:turn.candidate=None
@@ -144,8 +158,12 @@ def make_router(resolve):
                     digest.update(payload)
                     if not duplicate:
                         if seg is None:
-                            apply_prior_events(request,store,session,number)
+                            prior_digest=apply_prior_events(request,store,session,number)
                             turn,seg,duplicate=store.reserve(session,number,seq,revision,start)
+                            if not duplicate and prior_digest is not None:
+                                turn.prior_receipt_digest=prior_digest
+                            if not duplicate and payload and hasattr(svc, 'prepare_upload'):
+                                svc.prepare_upload(turn, revision)
                             # Another completed request may have won while this
                             # connection was waiting for its first PCM packet.
                         if not duplicate:store.append(turn,seg,payload)
