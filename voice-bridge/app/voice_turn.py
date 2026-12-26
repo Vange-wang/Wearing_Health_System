@@ -74,6 +74,7 @@ class Turn:
     retired_at: float = 0.0
     aborted_audio: bool = False
     prior_receipt_digest: bytes = b''
+    output_wait_until: float = 0.0
 
     def has_interrupted_receipt(self):
         start = self.events.get(1)
@@ -91,8 +92,40 @@ class TurnStore:
         self.retired = {}
         self.outputs=set()
         self.output_leases={}
+        self._output_changed = None
         self.sessions_seen=set()
         self.challenge=None
+
+    def output_changed(self):
+        # Wake all contenders, never cancel the task or lease they depend on.
+        event, self._output_changed = self._output_changed, None
+        if event is not None:
+            event.set()
+
+    async def wait_output_slot(self, turn, revision, owners):
+        """Only on saturation. Caller claims the slot before its next await."""
+        loop = asyncio.get_running_loop()
+        if not self.current(turn, revision):
+            raise TurnError('stale_revision')
+        if not turn.output_wait_until:
+            turn.output_wait_until = loop.time() + 0.250
+        deadline = turn.output_wait_until
+        while True:
+            if not self.current(turn, revision):
+                raise TurnError('stale_revision')
+            if loop.time() >= deadline:
+                raise TurnError('output_capacity', 413)
+            if len(owners) < 2:
+                return
+            if self._output_changed is None:
+                self._output_changed = asyncio.Event()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._output_changed.wait()
+            except TimeoutError:
+                if not self.current(turn, revision):
+                    raise TurnError('stale_revision') from None
+                raise TurnError('output_capacity', 413) from None
 
     def session_challenge(self):
         self.challenge=(secrets.token_hex(16),time.monotonic()+30)
@@ -119,6 +152,7 @@ class TurnStore:
     def retire(self, turn, reason='cancelled', *, cancel_candidate=True, failed_output=False):
         if not turn.active: return
         turn.active = False
+        self.output_changed()
         turn.retired_at = time.monotonic()
         turn.failure = reason
         turn.aborted_audio = failed_output and turn.expected_tx_bytes > 0 and not turn.generated
@@ -180,6 +214,8 @@ class TurnStore:
             if revision != turn.revision + 1 or turn.played: raise TurnError('revision_sequence')
             if turn.candidate: turn.candidate.cancel()
             turn.revision = revision
+            turn.output_wait_until = 0.0
+            self.output_changed()
             turn.candidate = None
             turn.draft = None
             turn.generated = False

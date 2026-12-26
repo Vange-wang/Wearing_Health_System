@@ -99,10 +99,14 @@ def make_router(resolve):
                 reason = turn.failure if turn is store.turn and turn.revision == revision else 'stale_revision'
                 yield packet(b'X',json.dumps({'error':reason or 'retired'}).encode())
                 return
-            if len(store.outputs)>=2:
-                store.retire(turn,'output_capacity')
-                yield packet(b'X',b'{"error":"output_capacity"}')
-                return
+            if len(store.outputs) >= 2:
+                try:
+                    await store.wait_output_slot(turn, revision, store.outputs)
+                except TurnError as exc:
+                    if store.current(turn, revision):
+                        store.retire(turn, exc.code)
+                    yield packet(b'X', json.dumps({'error': exc.code}).encode())
+                    return
             store.outputs.add(task)
             turn.candidate=task
             try:
@@ -137,6 +141,7 @@ def make_router(resolve):
             finally:
                 if turn.candidate is task:turn.candidate=None
                 store.outputs.discard(task)
+                store.output_changed()
         return StreamingResponse(body(),media_type='application/x-voice-v2')
 
     @router.get('/api/v2/voice/health')

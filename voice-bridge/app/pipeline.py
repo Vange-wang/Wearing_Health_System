@@ -27,6 +27,7 @@ from .stream_resources import RequestResources
 logger = logging.getLogger("voice-bridge.pipeline")
 
 SNAPSHOT_TTL_SECONDS = 600
+_EDGE_AUDIO_TIMEOUT = 7.0
 CONTEXT_REPLY_MAX_CHARS = 500
 SNAPSHOT_ROUTES = frozenset((LIGHTWEIGHT, RAG, HERMES, DATA))
 REPLAY_NO_SNAPSHOT_TEXT = "刚才没有可以重复的内容哦，先跟我说说话吧。"
@@ -570,6 +571,8 @@ class StreamingPipeline:
         # occupy all capacity and deadlock the missing earlier sentence.
         frame_queue: asyncio.Queue = FrameQueue(self.queue_capacity) if self.queue_capacity else asyncio.Queue()
         tts_first_recorded = False
+        first_tts_seq = None
+        private_v2 = captions_enabled and getattr(timing, "private_input", False)
         timing["tts_segment_gap_max_ms"] = 0
         timing["tts_segment_gap_count"] = 0
         comfort_queued = False
@@ -604,19 +607,50 @@ class StreamingPipeline:
             except Exception:
                 return None
 
-        async def _audio_packets(stream, bounded):
-            # Keep the two attempts below the BOX response idle deadline.
-            # Exclude consumer backpressure from the provider's idle time.
+        def _sentence_source(provider, sentence, kind):
+            if private_v2 and kind == "sentence" and hasattr(provider, "stream_reply"):
+                return provider.stream_reply(sentence, resources)
+            return provider.stream_synthesize(sentence)
+
+        async def _audio_packets(stream, bounded, prosody):
+            # Silence is not progress. Restart the idle budget only after a
+            # released WAV, excluding downstream playback backpressure.
+            if bounded:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + _EDGE_AUDIO_TIMEOUT
+            released = False
             while True:
                 try:
                     if bounded:
-                        async with asyncio.timeout(7):
+                        if loop.time() >= deadline:
+                            raise TimeoutError("Edge audio deadline exceeded")
+                        async with asyncio.timeout_at(deadline):
                             packet = await anext(stream)
                     else:
                         packet = await anext(stream)
                 except StopAsyncIteration:
                     break
+                progress = True
+                if prosody is not None:
+                    raw = packet
+                    packet = prosody.process(packet)
+                    if packet is None:
+                        continue
+                    # After onset, a short slice of silent padding is kept
+                    # for cadence. Send it without refreshing the speech clock.
+                    if bounded and released and len(raw) >= 46 and len(raw) % 2 == 0:
+                        from .speech_prosody import _QUIET
+                        samples = np.frombuffer(raw, dtype="<i2", offset=44)
+                        progress = samples.max() > _QUIET or samples.min() < -_QUIET
+                        if not progress:
+                            paused_at = loop.time()
                 yield packet
+                if bounded:
+                    released = True
+                    if progress:
+                        deadline = loop.time() + _EDGE_AUDIO_TIMEOUT
+                    else:
+                        deadline += loop.time() - paused_at
 
         async def _drain_stream(seg_iter, seq, kind, t0, sentence, engine=None):
             """流式产帧到 frame_queue。返回 (seg_i, last_seg, emitted_any, completed)。
@@ -638,18 +672,14 @@ class StreamingPipeline:
                 async with aclosing(seg_iter) as stream:
                     bounded = (getattr(timing, "private_input", False)
                                and getattr(engine or self.tts, "active_engine", None) == "edge")
-                    async for seg_wav in _audio_packets(aiter(stream), bounded):
-                        if prosody is not None:
-                            seg_wav = prosody.process(seg_wav)
-                            if seg_wav is None:
-                                continue
+                    async for seg_wav in _audio_packets(aiter(stream), bounded, prosody):
                         ready_at = time.perf_counter()
                         if last_segment_ready is not None:
                             gap_ms = round((ready_at - last_segment_ready) * 1000)
                             timing["tts_segment_gap_max_ms"] = max(timing["tts_segment_gap_max_ms"], gap_ms)
                             timing["tts_segment_gap_count"] += 1
                         last_segment_ready = ready_at
-                        if not tts_first_recorded:
+                        if not tts_first_recorded and (not private_v2 or seq == first_tts_seq):
                             timing["tts_first_ms"] = round((time.perf_counter() - t0) * 1000)
                             tts_first_recorded = True
                         emitted_any = True
@@ -664,7 +694,7 @@ class StreamingPipeline:
             return seg_i, last_seg, emitted_any, completed
 
         async def _worker():
-            nonlocal tts_first_recorded, tts_wall_t0
+            nonlocal tts_first_recorded, tts_wall_t0, first_tts_seq
             try:
                 while True:
                     item = await tts_queue.get()
@@ -672,6 +702,10 @@ class StreamingPipeline:
                         logger.info("worker: 收到结束哨兵，退出")
                         break
                     seq, kind, sentence = item
+                    # Claim in queue order, before a faster later worker can
+                    # report its own latency as that of the first sentence.
+                    if first_tts_seq is None:
+                        first_tts_seq = seq
                     if caption_texts is not None and seq not in caption_texts:
                         caption_texts[seq] = [sentence]
                     if not getattr(timing, 'private_input', False):
@@ -688,13 +722,16 @@ class StreamingPipeline:
                             logger.info("worker: 开始 TTS 合成 seq=%s kind=%s", seq, kind)
                             if preconn is not None:
                                 seg_i, last_seg, emitted, completed = await _drain_stream(
-                                    preconn.stream_synthesize(sentence), seq, kind, t0, sentence
+                                    _sentence_source(preconn, sentence, kind), seq, kind, t0, sentence
                                 )
-                                await _close_preconn(preconn, "used")
+                                if private_v2 and hasattr(preconn, "stream_reply"):
+                                    resources.task(_close_preconn(preconn, "used"))
+                                else:
+                                    await _close_preconn(preconn, "used")
                                 if not emitted:
                                     logger.warning("预连接首句失败，回退用时建连重合成")
                                     seg_i, last_seg, _, completed = await _drain_stream(
-                                        self.tts.stream_synthesize(sentence), seq, kind, t0, sentence
+                                        _sentence_source(self.tts, sentence, kind), seq, kind, t0, sentence
                                     )
                                 elif not completed:
                                     delivery_failed[0] = True
@@ -709,7 +746,7 @@ class StreamingPipeline:
                                         timing.use_multilingual = True
                                         engine = fallback
                                 seg_i, last_seg, emitted, completed = await _drain_stream(
-                                    engine.stream_synthesize(sentence), seq, kind, t0, sentence, engine
+                                    _sentence_source(engine, sentence, kind), seq, kind, t0, sentence, engine
                                 )
                                 # Only retry a completely unheard sentence. Partial
                                 # speech must never be replayed or marked complete.
@@ -717,11 +754,11 @@ class StreamingPipeline:
                                         and getattr(timing, "private_input", False)
                                         and getattr(engine, "active_engine", None) == "edge"):
                                     seg_i, last_seg, _, completed = await _drain_stream(
-                                        engine.stream_synthesize(sentence), seq, kind, t0, sentence, engine
+                                        _sentence_source(engine, sentence, kind), seq, kind, t0, sentence, engine
                                     )
                                 elif not emitted and fallback is not None and engine is not fallback:
                                     seg_i, last_seg, _, completed = await _drain_stream(
-                                        fallback.stream_synthesize(sentence), seq, kind, t0, sentence, fallback
+                                        _sentence_source(fallback, sentence, kind), seq, kind, t0, sentence, fallback
                                     )
                             if not completed:
                                 delivery_failed[0] = True
@@ -734,7 +771,7 @@ class StreamingPipeline:
                         else:
                             wav = await self.tts.synthesize(sentence)
                             dur_ms = (time.perf_counter() - t0) * 1000
-                            if not tts_first_recorded:
+                            if not tts_first_recorded and (not private_v2 or seq == first_tts_seq):
                                 timing["tts_first_ms"] = round(dur_ms)
                                 tts_first_recorded = True
                             await frame_queue.put(((seq, 0), kind, wav, True))

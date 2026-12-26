@@ -159,7 +159,8 @@ class VoiceV2Service:
         return self.tts
 
     async def answer(self,text,turn,revision):
-        if len(self.store.output_leases)>=2:raise TurnError('output_capacity',413)
+        if len(self.store.output_leases) >= 2:
+            await self.store.wait_output_slot(turn, revision, self.store.output_leases)
         lease=object()
         history=ConversationHistory()
         # Candidate-private input/history. Existing pipeline may commit only here.
@@ -233,6 +234,7 @@ class VoiceV2Service:
                                     'response_model':getattr(model,'last_response_model',None)}
             def released():
                 self.store.output_leases.pop(lease,None)
+                self.store.output_changed()
                 quiescent.set()
             async def cleanup():
                 try:

@@ -130,6 +130,37 @@ def _speech_config_msg() -> str:
     )
 
 
+def _reply_path(message, request_id: bytes) -> bytes:
+    """Validate one V2 response frame without logging provider/user data."""
+    if message.type == aiohttp.WSMsgType.TEXT:
+        headers, _, _ = message.data.partition("\r\n\r\n")
+        raw = headers.encode("utf-8")
+    elif message.type == aiohttp.WSMsgType.BINARY:
+        size = int.from_bytes(message.data[:2], "big")
+        if not size or size + 2 > len(message.data):
+            raise TTSError("invalid Edge header length")
+        # Two bytes of length precede the first header (X-RequestId).
+        raw = message.data[2:2 + size]
+    else:
+        raise TTSError("unexpected Edge websocket event")
+    fields = {}
+    for line in raw.rstrip(b"\r\n").split(b"\r\n"):
+        key, sep, value = line.partition(b":")
+        if not sep or not key or key in fields:
+            raise TTSError("invalid Edge response header")
+        fields[key] = value.strip()
+    if fields.get(b"X-RequestId") != request_id:
+        raise TTSError("unmatched Edge response")
+    path = fields.get(b"Path")
+    if message.type == aiohttp.WSMsgType.BINARY:
+        empty = size + 2 == len(message.data)
+        if path != b"audio" or fields.get(b"Content-Type") != (None if empty else b"audio/mpeg"):
+            raise TTSError("invalid Edge audio response")
+    elif path not in (b"turn.start", b"response", b"audio.metadata", b"turn.end"):
+        raise TTSError("unexpected Edge response path")
+    return path
+
+
 class _EdgePreconnect:
     """预建好的 edge WSS 连接（已发 speech.config），供首句发 ssml 流式合成。
 
@@ -148,17 +179,25 @@ class _EdgePreconnect:
         self._close_callbacks = []
         self._close_timeout = 2.0  # cleanup only; no change to synthesis timeouts
 
-    def _wire_ssml(self, text: str) -> str:
+    def _wire_ssml(self, text: str, *, strict=False) -> str:
         # 与 edge_tts.Communicate.__init__ 相同的文本处理链（escape + 去不兼容字符 + 分片）
         escaped = escape(remove_incompatible_characters(text))
         parts = list(split_text_by_byte_length(escaped, 4096))
+        if strict and (len(parts) != 1 or len(parts[0]) > 4096):
+            raise TTSError("Edge reply requires one complete sentence")
         return mkssml(self._tts_config, parts[0])
+
+    def stream_reply(self, text: str, resources):
+        """Only V2 opts into strict boundaries. The request already owns this socket."""
+        return self.stream_synthesize(text, strict=True)
 
     async def stream_synthesize(
         self,
         text: str,
         min_segment_samples: int = 800,
         later_min_segment_samples: int = 4800,
+        *,
+        strict: bool = False,
     ):
         """用预建连接发 ssml，流式解码 yield WAV 段（与 EdgeTTS.stream_synthesize 对齐）。"""
         import miniaudio
@@ -167,15 +206,34 @@ class _EdgePreconnect:
         emitted = 0
         first_sent = False
         got_audio = False
+        started = ended = False
+        request_id = connect_id()
+        expected = request_id.encode("ascii")
         try:
-            await self._ws.send_str(
-                ssml_headers_plus_data(connect_id(), date_to_string(), self._wire_ssml(text))
-            )
+            ssml = self._wire_ssml(text, strict=True) if strict else self._wire_ssml(text)
+            await self._ws.send_str(ssml_headers_plus_data(request_id, date_to_string(), ssml))
             async for msg in self._ws:
+                if strict:
+                    path = _reply_path(msg, expected)
+                    if path == b"turn.start" and not started:
+                        started = True
+                        continue
+                    if not started or path == b"turn.start":
+                        raise TTSError("unexpected Edge turn boundary")
+                    if path == b"turn.end":
+                        ended = True
+                        break
+                    if path != b"audio":
+                        continue
                 if msg.type == aiohttp.WSMsgType.BINARY and len(msg.data) >= 2:
                     hlen = int.from_bytes(msg.data[:2], "big")
-                    params, data = get_headers_and_data(msg.data, hlen)
-                    if params.get(b"Path") == b"audio" and data:
+                    if strict:  # Header, type and length already verified above.
+                        data = msg.data[2 + hlen:]
+                    else:
+                        params, data = get_headers_and_data(msg.data, hlen)
+                        if params.get(b"Path") != b"audio":
+                            continue
+                    if data:
                         got_audio = True
                         mp3_buf += data
                         try:
@@ -199,8 +257,12 @@ class _EdgePreconnect:
                     params, _ = get_headers_and_data(d, d.find(b"\r\n\r\n"))
                     if params.get(b"Path") == b"turn.end":
                         break
+        except TTSError:
+            raise
         except Exception as e:
             raise TTSError(f"edge 预连接流式合成失败: {type(e).__name__}") from None
+        if strict and not ended:
+            raise TTSError("incomplete Edge turn")
         # flush 剩余（含整句不足首段阈值的情况）
         if mp3_buf:
             try:
@@ -397,7 +459,24 @@ class EdgeTTS(TTSBase):
             except Exception as e:
                 raise TTSError(f"edge 流式 flush 解码失败: {type(e).__name__}") from None
 
-    async def open_preconnect(self, timeout: float = 2.0):
+    async def stream_reply(self, text: str, resources):
+        """A private V2 follow-up owns a fresh socket until turn.end.
+
+        Never wait for websocket shutdown inside the audio idle deadline.
+        RequestResources owns retries and cancellation of the close operation.
+        """
+        pre = await resources.task(
+            self.open_preconnect(timeout=4.0, sync_on_403=True), resource_result=True)
+        if pre is None:
+            raise TTSError("Edge reply connection unavailable")
+        try:
+            async with aclosing(pre.stream_reply(text, resources)) as packets:
+                async for packet in packets:
+                    yield packet
+        finally:
+            resources.task(pre.close())
+
+    async def open_preconnect(self, timeout: float = 2.0, *, sync_on_403=False):
         """方向1：预建 WSS + 发 speech.config（与 LLM 首句生成并行），返回可复用连接。
 
         - trust_env=False：不读环境代理变量（AGENTS.md「任何环境不得配置代理」红线）。
@@ -425,6 +504,13 @@ class EdgeTTS(TTSBase):
             raise
         except Exception as e:
             logger.warning("edge 预连接失败，回退用时建连: %s", type(e).__name__)
+            if sync_on_403 and isinstance(e, aiohttp.ClientResponseError) and e.status == 403:
+                # Retain Communicate's server-clock correction. The next
+                # *unheard-only* pipeline retry uses the corrected timestamp.
+                try:
+                    DRM.handle_client_response_error(e)
+                except Exception as sync_error:
+                    logger.warning("Edge clock sync failed: %s", type(sync_error).__name__)
             try:
                 await session.close()
             except Exception:
@@ -492,13 +578,20 @@ class TTSEngine:
         self._record_health(serial, True)
         return audio
 
-    def stream_synthesize(self, text: str, min_segment_samples: int = 800):
+    def stream_reply(self, text: str, resources):
+        return self.stream_synthesize(text, reply_resources=resources)
+
+    def stream_synthesize(self, text: str, min_segment_samples: int = 800, *, reply_resources=None):
         """方案2：流式合成（返回 async generator），供 pipeline 边收边发帧。"""
         async def stream():
             serial = self._begin_health_call()
             emitted = False
             try:
-                async with aclosing(self.primary.stream_synthesize(text, min_segment_samples)) as segments:
+                if reply_resources is not None and isinstance(self.primary, EdgeTTS):
+                    source = self.primary.stream_reply(text, reply_resources)
+                else:
+                    source = self.primary.stream_synthesize(text, min_segment_samples)
+                async with aclosing(source) as segments:
                     async for segment in segments:
                         if segment and not emitted:
                             emitted = True
