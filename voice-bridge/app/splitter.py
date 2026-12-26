@@ -270,3 +270,55 @@ class CaptionSentenceBuffer:
         elif self.raw:
             yield self._piece(len(self.raw), 'eof')
         self.pending = False
+
+
+class DialogueCadenceBuffer:
+    """Leave the first spoken phrase alone; pair two adjacent short sentences.
+
+    Preserves raw caption offsets, punctuation and order. Long text, line
+    breaks and question/exclamation boundaries are not joined. While waiting
+    for a match, release the pending phrase as soon as the next unit is too
+    long, rather than holding it until that sentence finishes.
+    """
+    def __init__(self, inner, short_limit=18):
+        self.inner = inner
+        self.short_limit = short_limit
+        self.pending = None
+
+    def _short(self, part):
+        t = part.tts_text.strip()
+        raw = part.raw_text
+        return (part.reason in ('natural', 'eof') and 2 <= len(t) <= self.short_limit
+                and bool(re.search(r'[\u4e00-\u9fff]', t))
+                and not re.search(r'[\r\n！？!?]', raw)
+                and not re.match(r'^\s*(?:[-*#>]|\d+[.)、])', raw))
+
+    def _accept(self, piece):
+        if self.pending is not None:
+            previous, self.pending = self.pending, None
+            if self._short(piece) and previous.raw_end == piece.raw_start:
+                joined = previous.tts_text.rstrip() + piece.tts_text.lstrip()
+                yield SpeechPiece(joined, previous.raw_text + piece.raw_text,
+                                  'paired', previous.raw_start, piece.raw_end)
+                return
+            yield previous
+        spoken = piece.tts_text.rstrip()
+        if self._short(piece) and spoken.endswith(('。', '；', ';')):
+            self.pending = piece
+        else:
+            yield piece
+
+    def feed_events(self, text):
+        for ch in text:
+            for piece in self.inner.feed_events(ch):
+                yield from self._accept(piece)
+            if self.pending is not None and len(self.inner.raw.strip()) > self.short_limit:
+                previous, self.pending = self.pending, None
+                yield previous
+
+    def flush_events(self):
+        for piece in self.inner.flush_events():
+            yield from self._accept(piece)
+        if self.pending is not None:
+            previous, self.pending = self.pending, None
+            yield previous

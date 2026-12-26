@@ -65,7 +65,7 @@ class TurnHistory(ConversationHistory):
 
 
 class VoiceV2Service:
-    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None):
+    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None, dialogue_tts=None):
         # Exact classes, not user-controlled names or prompt-only policy.
         # Hermes and subclasses with arbitrary tool methods are rejected.
         if type(model) is not DeepSeekVoiceLLM:
@@ -75,6 +75,7 @@ class VoiceV2Service:
         self.weather_search = OpenMeteoWeatherSearch() if weather else None
         self.web_search = web_search
         self.search_ack = search_ack
+        self.dialogue_tts = dialogue_tts
         self.store=TurnStore(TurnHistory(),limits)
         self.initialized=True
         self.recent_requests={}
@@ -105,6 +106,12 @@ class VoiceV2Service:
             self.outcome('asr','rejected' if rejected else 'failed','no_speech' if rejected else 'recognition_failed')
             raise
 
+    def _pick_dialogue_tts(self, ordinary_dialogue):
+        variant = self.dialogue_tts
+        if ordinary_dialogue and variant is not None and variant.last_probe_ok is True:
+            return variant
+        return self.tts
+
     async def answer(self,text,turn,revision):
         if len(self.store.output_leases)>=2:raise TurnError('output_capacity',413)
         lease=object()
@@ -133,9 +140,13 @@ class VoiceV2Service:
             router=SimpleNamespace(normalize_asr=lambda value:value,
                                    classify_followup=lambda value:None,
                                    route=lambda *_:LIGHTWEIGHT)
+        ordinary_dialogue = not weather_request and not write_request and not isinstance(backend, CheckedChat)
+        model.natural_dialogue_style = ordinary_dialogue
+        selected_tts = self._pick_dialogue_tts(ordinary_dialogue)
         backend=BoundedAnswer(backend)
-        pipe=StreamingPipeline(None,backend,self.tts,None,sentence_gap_ms=0,
+        pipe=StreamingPipeline(None,backend,selected_tts,None,sentence_gap_ms=0,
                                max_frame_bytes=256*1024,tts_workers=2,queue_capacity=4,router=router,
+                               smooth_dialogue=ordinary_dialogue,
                                comfort_text="正在搜索。", acknowledgements={"web_search": self.search_ack})
         self.outcome('answer','running')
         timing=TimingRecord();timing.captions_enabled=True;timing.private_input=True

@@ -58,7 +58,7 @@ from .pipeline import (
 )
 from .router import Router
 from .schemas import HealthDataIn, HealthDataStatus, HealthResponse, TTSHealth
-from .tts import TTSError, create_tts, probe_edge
+from .tts import EdgeTTS, TTSEngine, TTSError, create_tts, probe_edge
 from .vad import VADGate
 from .stream_resources import RequestResources
 from .response_owner import VoiceStreamOwner, OwnedStreamingResponse
@@ -131,6 +131,7 @@ from .voice_turn import Limits as VoiceV2Limits
 _voice_v2_service = None
 _voice_v2_asr = None
 _voice_v2_search_ack = None
+_voice_v2_dialogue_tts = None
 
 def _resolve_voice_v2():
     global _voice_v2_service
@@ -145,6 +146,7 @@ def _resolve_voice_v2():
             weather=bool(getattr(llm, 'enabled', False)),
             web_search=cfg.voice_v2_web_search,
             search_ack=_voice_v2_search_ack,
+            dialogue_tts=_voice_v2_dialogue_tts,
         )
     return _voice_v2_service
 
@@ -186,7 +188,8 @@ async def startup():
     """启动时预加载模型、构造流水线并探测 edge 连通性（Spec §5.1 health）。"""
     global asr, streaming_asr, llm, lightweight_llm, tts, vad, pipeline, knowledge, health_store
     global alert_outbox, wechat_pusher
-    global _startup_resources, _voice_v2_asr
+    global _startup_resources, _voice_v2_asr, _voice_v2_dialogue_tts
+    _voice_v2_dialogue_tts = None
     if cfg.voice_v2_enabled and cfg.weather_enabled:
         from .weather_dns import cache as weather_dns_cache
         weather_dns_cache.start()
@@ -255,6 +258,22 @@ async def startup():
         await tts.maintain_health(cfg.tts_probe_interval_s)
     if tts is not None:
         _background_task(_tts_probe_loop())
+
+    # Independent Edge instance: dialogue prosody must not change the alert TTS.
+    if cfg.voice_v2_enabled and tts is not None and cfg.tts_primary == "edge":
+        try:
+            voice = TTSEngine(
+                EdgeTTS(cfg.tts_edge_voice, "-3%", "+0Hz", proxy=cfg.tts_edge_proxy),
+                probe_timeout=cfg.tts_probe_timeout,
+            )
+            if await voice.probe():
+                _voice_v2_dialogue_tts = voice
+                _background_task(voice.maintain_health(cfg.tts_probe_interval_s))
+                logger.info("Natural dialogue voice ready: rate=-3%% pitch=+0Hz (alerts unchanged)")
+            else:
+                logger.warning("Natural dialogue voice probe failed; keeping base speech")
+        except Exception as exc:
+            logger.warning("Natural dialogue voice unavailable; keeping base speech: %s", type(exc).__name__)
 
     vad = VADGate(
         enabled=cfg.vad_enabled,

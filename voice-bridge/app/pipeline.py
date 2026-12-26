@@ -133,6 +133,7 @@ class StreamingPipeline:
         data_stale_seconds: float = 300,
         tts_workers: int = 8,
         queue_capacity: int = 0,
+        smooth_dialogue: bool = False,
     ):
         self.asr = asr
         self.llm = llm          # 慢路径 Hermes
@@ -141,6 +142,7 @@ class StreamingPipeline:
         self.vad = vad
         self.max_frame_bytes = int(max_frame_bytes)
         self.sentence_max_chars = int(sentence_max_chars)
+        self.smooth_dialogue = bool(smooth_dialogue)
         self.comfort_text = comfort_text
         self.sentence_gap_ms = int(sentence_gap_ms)  # A6 句间停顿
         self.router = router
@@ -457,6 +459,9 @@ class StreamingPipeline:
         if captions_enabled:
             from .splitter import CaptionSentenceBuffer, DisplayCleaner
             splitter = CaptionSentenceBuffer(max_chars=self.sentence_max_chars)
+            if self.smooth_dialogue:
+                from .splitter import DialogueCadenceBuffer
+                splitter = DialogueCadenceBuffer(splitter)
             display_cleaner = DisplayCleaner()
         else:
             splitter = SentenceBuffer(max_chars=self.sentence_max_chars)

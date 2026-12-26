@@ -182,6 +182,17 @@ class DeepSeekVoiceLLM(MiMoLLM):
     name = "deepseek"
 
     def _system_prompt(self, user_text=""):
+        base = self._voice_system_prompt(user_text)
+        if not getattr(self, "natural_dialogue_style", False):
+            return base
+        return base + (
+            "\n说给正在听的人，不要写成给人看的稿子。先直接回应，再说一两句具体的。"
+            "按意思分成自然的短语，用逗号给小停顿，用问号保留真正的反问或追问。"
+            "句长可以有变化，不要每句一样长，也别堆语气词、拟声词或固定开场。"
+            "不念标题、编号和格式符号。事实、数字和必要提醒照实说，不自行改写数值。"
+        )
+
+    def _voice_system_prompt(self, user_text=""):
         if getattr(self, "public_web_configured", False):
             return LightweightLLM._system_prompt(self, user_text)
         if getattr(self, 'direct_weather_configured', False):
