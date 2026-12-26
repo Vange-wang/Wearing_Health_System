@@ -447,9 +447,13 @@ class StreamingPipeline:
         # 慢路径（Hermes）首句 >2s 才到，预连接会空闲恶化（C3 实测 2s 空闲净等待反而变慢），
         # 且已有安抚语先行，故慢路径不预连。
         preconn_state = None
-        if response_route != HERMES and self.tts is not None and hasattr(self.tts, "open_preconnect"):
+        # V2 direct weather also passes through the default route. Use its
+        # existing connection without preconnecting unrelated slow requests.
+        early = getattr(timing, "early_edge", None) if getattr(timing, "private_input", False) else None
+        if ((response_route != HERMES or early is not None)
+                and self.tts is not None and hasattr(self.tts, "open_preconnect")):
             preconn_state = {
-                "task": getattr(timing, "early_edge", None) or resources.task(
+                "task": early or resources.task(
                     self.tts.open_preconnect(), resource_result=True),
                 "used": False,
                 "disabled": False,

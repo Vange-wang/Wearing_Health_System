@@ -1,6 +1,7 @@
 """V2 voice adapter with bounded read-only weather and public web lookup."""
 import asyncio
 import copy
+import logging
 import re
 import time
 from types import SimpleNamespace
@@ -131,9 +132,12 @@ class VoiceV2Service:
         # Private stream owns an explicit copy; provider finally.clear cannot
         # mutate the segment owner while another revision still needs its ASR.
         self.outcome('asr','running')
+        started = time.monotonic()
         try:
             text=await self.turn_asr.recognize(pcm)
             self.outcome('asr','success')
+            logging.getLogger('voice-bridge.v2').info('asr_done pcm_ms=%d elapsed_ms=%d',
+                len(pcm)//32, round((time.monotonic()-started)*1000))
             return text
         except asyncio.CancelledError:
             self.outcome('asr','cancelled')
@@ -148,8 +152,9 @@ class VoiceV2Service:
         if self.local_tts is not None and self.local_tts.last_probe_ok is True:
             return self.local_tts
         variant = self.dialogue_tts
-        if (variant is not None and variant.last_probe_ok is True
-                and (ordinary_dialogue or self.tts.last_probe_ok is not True)):
+        # V2 prepares the voice before ASR knows the route. Keep one timbre
+        # for questions, weather and search. V1 and alerts retain the base voice.
+        if variant is not None and variant.last_probe_ok is True:
             return variant
         return self.tts
 

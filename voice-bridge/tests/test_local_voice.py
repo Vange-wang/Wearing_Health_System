@@ -140,3 +140,29 @@ def test_v2_follows_real_probe_and_all_routes():
         assert snapshot(svc)["ready"]
         assert svc._pick_dialogue_tts(True) is base
     asyncio.run(run())
+
+
+def test_ready_dialogue_instance_used_from_upload_through_all_v2_routes():
+    async def run():
+        class Edge:
+            active_engine = 'edge'
+            last_probe_ok = True
+            async def open_preconnect(self):
+                return self
+            async def close(self):
+                pass
+        svc = VoiceV2Service.__new__(VoiceV2Service)
+        svc._closing_upload = svc._upload = svc.local_tts = None
+        svc.tts, svc.dialogue_tts = Edge(), Edge()
+        for ordinary in (True, False):
+            owner = object()
+            svc.prepare_upload(owner, 1)
+            selected = svc._pick_dialogue_tts(ordinary)
+            taken = svc._claim_upload(owner, 1, selected)
+            assert selected is svc.dialogue_tts
+            assert hasattr(taken, "early_edge")
+            assert await taken.early_edge is selected
+            await taken.resources.aclose()
+        svc.dialogue_tts.last_probe_ok = False
+        assert svc._pick_dialogue_tts(True) is svc.tts
+    asyncio.run(run())

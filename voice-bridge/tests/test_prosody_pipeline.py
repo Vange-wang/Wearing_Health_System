@@ -117,3 +117,20 @@ def test_retry_only_before_first_voice_in_a_sentence(partial):
         assert len(asyncio.run(_run(voice))) == 1
         assert voice.calls == 2
 
+
+
+def test_private_weather_route_can_claim_existing_preconnection():
+    async def run():
+        pre = _Pre(False)
+        voice = _Voice()
+        flow = StreamingPipeline(None, _Text(), voice, None, tts_workers=1,
+                                 queue_capacity=4, router=None, sentence_gap_ms=0)
+        clock = TimingRecord()
+        clock.private_input = clock.captions_enabled = True
+        clock.early_edge = clock.resources.task(asyncio.sleep(0, result=pre), resource_result=True)
+        try:
+            data = [frame async for frame in flow.run_text("天气", clock)]
+            assert data and pre.closed and voice.calls == 0
+        finally:
+            await clock.resources.aclose()
+    asyncio.run(run())

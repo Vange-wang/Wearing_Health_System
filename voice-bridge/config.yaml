@@ -91,8 +91,6 @@ voice_v2:
   web_search: true
   # Preloaded at startup, never load a local model on the first user request.
   asr_engine: "sensevoice"
-  local_voice: "piper"
-  speech_speed: 1.03
   seconds: 120
   segments: 16
   chars: 8000

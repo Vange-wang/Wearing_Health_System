@@ -4,6 +4,7 @@ import hashlib
 import logging
 import json
 import struct
+import time
 from fastapi import APIRouter, Request, HTTPException
 from starlette.responses import StreamingResponse, JSONResponse
 from .device_auth import require_device_token
@@ -11,6 +12,9 @@ from .audio_input import bounded_chunks, AudioInputTooLarge, AudioInputIdleTimeo
 from .pipeline import SEARCH_STARTED, SEARCH_FINISHED
 from .voice_turn import TurnError
 from .tx_audio_quantity import stereo_output_bytes
+
+
+_telemetry = logging.getLogger("voice-bridge.v2")
 
 
 def packet(kind, data):
@@ -102,7 +106,9 @@ def make_router(resolve):
             store.outputs.add(task)
             turn.candidate=task
             try:
+                started = time.monotonic()
                 text=await store.merged(turn,revision,seq)
+                _telemetry.info("input_ready rev=%d wait_ms=%d", revision, round((time.monotonic()-started)*1000))
                 if not store.current(turn,revision):return
                 meta=json.dumps({'session':session,'turn':number,'revision':revision,'last_segment':seq}).encode()
                 yield packet(b'M',meta)
@@ -111,6 +117,8 @@ def make_router(resolve):
                     if data is SEARCH_STARTED or data is SEARCH_FINISHED:
                         yield packet(b'M', b'{"search":true}' if data is SEARCH_STARTED else b'{"search":false}')
                         continue
+                    if not turn.frame_count:
+                        _telemetry.info("output_first rev=%d after_upload_ms=%d", revision, round((time.monotonic()-started)*1000))
                     turn.expected_tx_bytes+=stereo_output_bytes(data)
                     turn.frame_count+=1
                     yield packet(b'F',struct.pack('!I',turn.frame_count)+data)
@@ -145,6 +153,8 @@ def make_router(resolve):
     @router.post('/api/v2/voice/stream')
     async def stream(request:Request):
         svc=service(request);store=svc.store;turn=seg=None;duplicate=False
+        start_clock = time.monotonic()
+        first_clock = None
         try:
             session,number,revision=identity(request)
             seq=integer(request,'x-voice-segment');start=integer(request,'x-voice-sample-start')
@@ -153,6 +163,8 @@ def make_router(resolve):
             async for kind,payload in frames(request,store.limits.segment_bytes+4096):
                 if end is not None: raise TurnError('data_after_end',400)
                 if kind==b'P':
+                    if first_clock is None:
+                        first_clock = time.monotonic()
                     count+=len(payload)
                     if count>store.limits.segment_bytes or len(payload)%2: raise TurnError('pcm_bounds',413)
                     digest.update(payload)
@@ -177,6 +189,8 @@ def make_router(resolve):
                 return JSONResponse({'status':'duplicate','segment':seq})
             if seg is None:raise TurnError('no_speech',400)
             store.finish(turn,seg,end['reason'],end['samples'],end['sha256'],svc.recognize)
+            _telemetry.info("upload_done rev=%d pcm_ms=%d before_pcm_ms=%d upload_ms=%d", revision, count//32,
+                            round((first_clock-start_clock)*1000), round((time.monotonic()-first_clock)*1000))
             if seg.reason=='segment_limit':
                 return JSONResponse({'status':'segment_accepted','segment':seq})
 
@@ -187,6 +201,9 @@ def make_router(resolve):
                 logging.getLogger("voice-bridge.v2").warning("stream_conflict reason=%s", exc.code)
             raise HTTPException(exc.status,exc.code) from None
         except (AudioInputTooLarge,AudioInputIdleTimeout) as exc:
+            if isinstance(exc, AudioInputIdleTimeout):
+                _telemetry.warning("upload_idle has_pcm=%d elapsed_ms=%d", int(first_clock is not None),
+                                   round((time.monotonic()-start_clock)*1000))
             if turn is not None and seg is not None and not duplicate:store.retire(turn,'body_limit')
             raise HTTPException(413 if isinstance(exc,AudioInputTooLarge) else 408,'body_limit') from None
         except (ValueError,TypeError,KeyError):
