@@ -1,0 +1,445 @@
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -11,6 +11,7 @@
+         "display_dispatch.c"
+         "dns_ip_probe.c"
+         "http_body_dynamic.c"
++        "box_scene.c"
+         "caption_ui.c"
+         "caption_text.c"
+         "box_caption_font.c"
+--- a/main/voice_agent.c
++++ b/main/voice_agent.c
+@@ -153,9 +153,10 @@
+ /* 屏幕 emoji 状态显示（需求1）：WiFi 状态标志 + LVGL 图片对象 */
+ static volatile uint32_t s_dns_net_generation, s_dns_disconnect_count, s_dns_last_reason;
+ static volatile bool s_wifi_up = false;     /* got IP 置 true，disconnected 置 false */
+-static lv_obj_t *s_emoji_img = NULL;        /* 屏幕 emoji 图片控件 */
+ static volatile bool s_listening_visual_active = false;
+-static const char *volatile s_status_emoji_path = EMOJI_BOTH_DN;
++static volatile uint32_t s_ui_waiting_answer;
++static bool s_ui_task_failed;
++static bool s_ui_dispatch_ready;
+ 
+ static void listening_visual_request(bool active, uint32_t generation);
+ static void notify_talk_task(void);
+@@ -991,6 +992,7 @@
+     ESP_LOGI(TAG,
+              "wake:barge_in_detected generation=%u elapsed_us=%lld",
+              (unsigned)generation, (long long)elapsed_us);
++    caption_ui_cancel(generation);
+     const bool audio_cancelled = audio_session_cancel_talk(generation);
+     ESP_LOGI(TAG,
+              "wake:playback_cancelled generation=%u elapsed_us=%lld audio_session=%d",
+@@ -1312,24 +1314,9 @@
+                  (unsigned)context->codec.generation, (long long)now_us,
+                  (long long)first_pcm_us,
+                  (long long)model_to_first_pcm_us);
+-        /* Audio has already been written. No LVGL call/display lock here;
+-         * caption ownership goes to the existing asynchronous UI queue. */
+-        char *caption = context->caption_text != NULL
+-                            ? strdup(context->caption_text) : NULL;
+-        if (caption != NULL) {
+-            if (ack_output_cancelled(user)) {
+-                free(caption);
+-            } else {
+-                caption_ui_begin(context->codec.generation);
+-                (void)caption_ui_submit(caption, context->codec.generation);
+-                caption_ui_finish(context->codec.generation);
+-                if (ack_output_cancelled(user)) {
+-                    caption_ui_cancel(context->codec.generation);
+-                }
+-            }
+-        } else {
+-            ESP_LOGW(TAG, "caption:unavailable reason=ack_text_allocation");
+-        }
++        /* A cue belongs to revision zero. Never cover confirmed input. */
++        if(!ack_output_cancelled(user) && wake_engine_state()==WAKE_ENGINE_STATE_ACK_PLAYING)
++            caption_ui_ack(context->codec.generation,context->caption_text);
+     }
+     return written;
+ }
+@@ -1408,6 +1395,7 @@
+         if (ack_duplex) {
+             duplex_audio_end_playback();
+         }
++        caption_ui_end(generation,0,result==WAKE_ACK_PLAY_OK && !ack_output_cancelled(&output_context));
+         wake_engine_ack_playback_done(generation);
+         audio_session_release(AUDIO_SESSION_OWNER_TALK);
+         __atomic_store_n(&s_ack_playback_generation, 0U, __ATOMIC_RELEASE);
+@@ -1678,6 +1666,14 @@
+ {
+     uint32_t generation = wake_engine_generation();
+     uint32_t events = wake_engine_take_events();
++    if(events & (WAKE_ENGINE_EVENT_SPEECH_START|WAKE_ENGINE_EVENT_BARGE_IN)){
++        s_ui_waiting_answer=0;
++        caption_ui_input();
++    }
++    if(events & WAKE_ENGINE_EVENT_SPEECH_END)s_ui_waiting_answer=generation;
++    if(events & (WAKE_ENGINE_EVENT_BACKLOG_STALL|WAKE_ENGINE_EVENT_CANCELLED_BY_KEY|
++                 WAKE_ENGINE_EVENT_ROUND_TIMEOUT|WAKE_ENGINE_EVENT_BUFFER_OVERFLOW))
++        caption_ui_cancel(generation);
+     log_wake_events(events, generation);
+     const uint32_t visual_stop_events =
+         WAKE_ENGINE_EVENT_NO_SPEECH_TIMEOUT |
+@@ -1956,6 +1952,7 @@
+         const int64_t round_started_us = esp_timer_get_time();
+         VD_INC(turn_begin);VD_SET(talk_phase,4U);
+         v2_voice_round(generation);
++        if(s_ui_waiting_answer==generation)s_ui_waiting_answer=0;
+         prepared_voice_http_cleanup(&prepared);
+         /* Upload failure owns no playback lease. Let ACK finish its own cleanup
+          * before retiring this generation; cancellation still wakes ACK itself. */
+@@ -2158,23 +2155,10 @@
+     }
+ }
+ 
+-/* ---------------- 屏幕 emoji 状态显示（需求1，Spec §1.3） ---------------- */
+-
+-/* 初始化屏幕 + LVGL（照抄 image_display.c app_main，LVGL 9.5 已验证）。
+- * 在 bsp_i2c_init() 之后调用；SPIFFS 挂载 + 显示 + 背光 + 创建 emoji 图片控件。 */
++/* Scene and caption objects share one LVGL transaction. Retain the original
++ * status/listening event dispatch without decoding or rescaling old photos. */
+ static bool apply_emoji_on_lvgl(const char *path);
+ static bool apply_visual_on_lvgl(uint32_t command);
+-static void caption_place_emoji(bool expanded)
+-{
+-    if (s_emoji_img) lv_obj_align(s_emoji_img, LV_ALIGN_CENTER, 0, expanded ? -76 : -66);
+-}
+-static void caption_layout_tick(lv_timer_t *timer)
+-{
+-    (void)timer;
+-    lv_display_t *display=lv_display_get_default();
+-    if (display) caption_ui_apply_layout(caption_place_emoji,
+-        lv_display_get_horizontal_resolution(display), lv_display_get_vertical_resolution(display));
+-}
+ static void display_init(void)
+ {
+     bsp_display_cfg_t cfg = {
+@@ -2192,21 +2176,14 @@
+     ESP_LOGI(TAG,"display:stage id=3 ok=%d",mount==ESP_OK);
+ 
+     if (bsp_display_lock(5000)) {
+-        s_emoji_img = lv_img_create(lv_scr_act());
+-        lv_image_set_scale(s_emoji_img, LISTENING_VISUAL_SCALE_NORMAL);
+         caption_ui_init();
+-        if (!lv_timer_create(caption_layout_tick, 20, NULL)) {
+-            caption_ui_apply_layout(NULL, 0, 0);
+-            ESP_LOGW(TAG, "caption:unavailable reason=layout_timer");
+-        }
+         bool dispatch=display_dispatch_init(apply_emoji_on_lvgl,apply_visual_on_lvgl);
++        s_ui_dispatch_ready=dispatch;
+         ESP_LOGI(TAG,"display:stage id=4 ok=%d",dispatch);
+-        ESP_LOGI(TAG, "caption:ready protocol=after-audio-v1 font=BoxCaption16 emoji_px=80");
+-        caption_place_emoji(caption_ui_layout_expanded());
++        ESP_LOGI(TAG, "caption:ready protocol=after-audio-v1 viewport=272x128 rows=5");
+         bsp_display_unlock();
+-        ESP_LOGI(TAG, "display init OK: emoji widget created");
+     } else {
+-        ESP_LOGE(TAG, "bsp_display_lock TIMEOUT - emoji widget not created");
++        ESP_LOGE(TAG, "display:scene init timeout");
+     }
+ }
+ 
+@@ -2281,17 +2258,33 @@
+ 
+ static bool apply_emoji_on_lvgl(const char *path)
+ {
+-    int stack_marker;
+-    if (!esp_ptr_in_dram(&stack_marker)) { ESP_LOGE(TAG,"display:stage id=5 ok=0"); return false; }
+-    if (!s_emoji_img || !path || s_listening_visual_active) return false;
+-    lv_img_set_src(s_emoji_img,path);
+-    caption_place_emoji(caption_ui_layout_expanded());
+-    return lv_image_get_src(s_emoji_img)!=NULL;
+-}
+-
+-static void listening_scale_exec(void *object, int32_t value)
+-{
+-    lv_image_set_scale((lv_obj_t *)object, (uint32_t)value);
++    /* Preserve dispatch acknowledgements. The scene samples actual link
++     * readiness instead of using a cached path as its data source. */
++    return path!=NULL;
++}
++
++caption_signal_t caption_voice_signal(void)
++{
++    caption_signal_t info={.wifi=s_wifi_up,.service=s_wifi_up && s_voice_tasks_ready &&
++        !s_capture_fault && service_origin_ready(),.listening=s_listening_visual_active};
++    /* Diagnostics use a zero-wait snapshot. Do not acquire the audio or
++     * network transport mutex while holding the display lock. */
++#ifdef VOICE_WAKE_DIAGNOSTICS
++    static wake_engine_diag_t last;
++    wake_engine_diag_t current;
++    if(wake_engine_diag_snapshot(&current))last=current;
++    if(last.valid){
++        info.thinking=last.state==WAKE_ENGINE_STATE_WAIT_SPEECH && last.generation &&
++                      last.generation==s_ui_waiting_answer;
++        info.listening=last.state==WAKE_ENGINE_STATE_WAIT_SPEECH ||
++                       last.state==WAKE_ENGINE_STATE_UPLOADING ||
++                       last.state==WAKE_ENGINE_STATE_ACK_PLAYING ||
++                       last.state==WAKE_ENGINE_STATE_WAKE_TAIL_CONFIRM;
++    }
++#else
++    info.thinking=s_ui_waiting_answer && !info.listening;
++#endif
++    return info;
+ }
+ 
+ static void listening_visual_request(bool active, uint32_t generation)
+@@ -2308,52 +2301,12 @@
+ 
+ static bool apply_visual_on_lvgl(uint32_t command)
+ {
+-    int stack_marker;
+-    if (!esp_ptr_in_dram(&stack_marker)) { ESP_LOGE(TAG,"display:stage id=6 ok=0"); return false; }
+-    if (!s_emoji_img) return false;
+-        bool start = (command & 0x80000000U) != 0U;
+-        uint32_t generation = command & 0x7FFFFFFFU;
+-        if (start &&
+-            (wake_engine_generation() != generation ||
+-             wake_engine_trigger_mode() != WAKE_ENGINE_MODE_WAKE ||
+-             (wake_engine_state() != WAKE_ENGINE_STATE_WAIT_SPEECH &&
+-              wake_engine_state() != WAKE_ENGINE_STATE_UPLOADING))) {
+-            start = false;
+-        }
+-
+-        if (start) {
+-            s_listening_visual_active = true;
+-        }
+-            lv_anim_delete(s_emoji_img, listening_scale_exec);
+-            if (start) {
+-                lv_img_set_src(s_emoji_img, s_status_emoji_path);
+-                caption_place_emoji(caption_ui_layout_expanded());
+-                lv_image_set_scale(s_emoji_img,
+-                                   LISTENING_VISUAL_SCALE_NORMAL);
+-                lv_anim_t animation;
+-                lv_anim_init(&animation);
+-                lv_anim_set_var(&animation, s_emoji_img);
+-                lv_anim_set_exec_cb(&animation, listening_scale_exec);
+-                lv_anim_set_values(&animation,
+-                                   LISTENING_VISUAL_SCALE_NORMAL,
+-                                   LISTENING_VISUAL_SCALE_MIN);
+-                lv_anim_set_duration(&animation,
+-                                     LISTENING_VISUAL_HALF_PERIOD_MS);
+-                lv_anim_set_reverse_duration(
+-                    &animation, LISTENING_VISUAL_HALF_PERIOD_MS);
+-                lv_anim_set_repeat_count(&animation,
+-                                         LV_ANIM_REPEAT_INFINITE);
+-                lv_anim_set_path_cb(&animation, lv_anim_path_ease_in_out);
+-                lv_anim_start(&animation);
+-            } else {
+-                lv_image_set_scale(s_emoji_img,
+-                                   LISTENING_VISUAL_SCALE_NORMAL);
+-                lv_img_set_src(s_emoji_img, s_status_emoji_path);
+-                caption_place_emoji(caption_ui_layout_expanded());
+-            }
+-
+-    if (!start) s_listening_visual_active=false;
+-    return lv_image_get_src(s_emoji_img)!=NULL;
++    if(__atomic_exchange_n(&s_ui_task_failed,false,__ATOMIC_ACQ_REL)){
++        caption_ui_fallback();
++        return true;
++    }
++    s_listening_visual_active=(command & 0x80000000U)!=0;
++    return true;
+ }
+ 
+ static void visual_task(void *arg)
+@@ -2399,7 +2352,6 @@
+         } else {
+             next = EMOJI_BOTH_DN;   /* 🌚 */
+         }
+-        s_status_emoji_path = next;
+ 
+         if (cur == NULL || strcmp(cur, next) != 0 || wifi != last_wifi) {
+             ESP_LOGI(TAG, "status: wifi=%d vb=%d -> emoji %s", wifi, vb_ok, strrchr(next, '/') ? strrchr(next, '/') + 1 : next);
+@@ -2614,7 +2566,13 @@
+     /* UI-only stack in PSRAM; reserve internal RAM for voice tasks first. */
+     if (xTaskCreateWithCaps(caption_ui_task, "captions", 4096, NULL, 2, NULL,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
++    {
+         ESP_LOGE(TAG,"caption:unavailable reason=task_create");
++        if(s_ui_dispatch_ready){
++            __atomic_store_n(&s_ui_task_failed,true,__ATOMIC_RELEASE);
++            display_dispatch_visual(0);
++        }
++    }
+     /* P4：低优先级预警轮询不在首字路径，其栈使用 PSRAM，保留关键任务内部栈。 */
+     BaseType_t alert_task_result = xTaskCreateWithCaps(
+         alert_poll_task, "alert_poll", 4096, NULL, 4, NULL,
+--- a/main/voice_v2_runtime.inc
++++ b/main/voice_v2_runtime.inc
+@@ -27,20 +27,14 @@
+ static StaticQueue_t s_v2_play_queue_state;
+ static uint8_t *s_v2_play_queue_storage;
+ static volatile uint32_t s_v2_play_frame;
+-#define V2_PENDING_CAPTIONS 192U
+ typedef struct {
+     v2_play_item_t rx,play;
+-    char *caption[V2_PENDING_CAPTIONS];
+-    uint32_t frame[V2_PENDING_CAPTIONS],generation[V2_PENDING_CAPTIONS],revision[V2_PENDING_CAPTIONS];
++    char caption[513]; /* RX only. Playback publishes a monotone frame number. */
+     char prior_started[96],prior_terminal[512],prior_header[1025];
+ } v2_psram_work_t;
+ static v2_psram_work_t *s_v2_work;
+ #define s_v2_rx_item (s_v2_work->rx)
+ #define s_v2_play_item (s_v2_work->play)
+-#define s_v2_pending_caption (s_v2_work->caption)
+-#define s_v2_pending_frame (s_v2_work->frame)
+-#define s_v2_pending_generation (s_v2_work->generation)
+-#define s_v2_pending_revision (s_v2_work->revision)
+ #define s_v2_prior_started (s_v2_work->prior_started)
+ #define s_v2_prior_terminal (s_v2_work->prior_terminal)
+ #define s_v2_prior_header (s_v2_work->prior_header)
+@@ -149,7 +143,6 @@
+         return false;
+     }
+     if(ok)ok=wake_result==1;
+-    if(ok)caption_ui_begin(generation);
+     return ok;
+ }
+ 
+@@ -248,6 +241,7 @@
+         if(action==ORIGIN_CANCEL_OLD){
+             s_origin_cancel_requested=true;
+             uint32_t generation=audio_session_capture_generation();
++            caption_ui_cancel(generation);
+             xSemaphoreTake(s_v2_lock,portMAX_DELAY);s_v2_capture.failed=true;xSemaphoreGive(s_v2_lock);
+             (void)audio_session_stop_capture(generation);(void)audio_session_cancel_talk(generation);
+             audio_session_cancel_alert();(void)wake_engine_finish_round(generation,false);bsp_audio_tx_cancel(generation);notify_talk_task();
+@@ -432,22 +426,6 @@
+     }
+     return (int)length;
+ }
+-static bool v2_caption_received(char *text,uint32_t frame)
+-{
+-    xSemaphoreTake(s_v2_lock,portMAX_DELAY);
+-    bool immediate=s_v2_play_frame>=frame && s_response_playback_started_us>0;
+-    if(!immediate) {
+-        unsigned slot=0;
+-        while(slot<V2_PENDING_CAPTIONS && s_v2_pending_caption[slot])slot++;
+-        if(slot==V2_PENDING_CAPTIONS){xSemaphoreGive(s_v2_lock);free(text);return false;}
+-        s_v2_pending_caption[slot]=text;s_v2_pending_frame[slot]=frame;
+-        s_v2_pending_generation[slot]=s_v2_output_context.generation;
+-        s_v2_pending_revision[slot]=s_v2_output_context.revision;
+-    }
+-    xSemaphoreGive(s_v2_lock);
+-    if(immediate)caption_ui_submit(text,s_v2_output_context.generation);
+-    return true;
+-}
+ static void v2_player_task(void *arg)
+ {
+     (void)arg;
+@@ -468,22 +446,17 @@
+             ok=codec_output_write(&ctx,s_v2_play_item.data,s_v2_play_item.size)==(int)s_v2_play_item.size;
+         }
+         xSemaphoreTake(s_v2_lock,portMAX_DELAY);
++        bool advanced=false;
+         if(ok && s_v2_capture.generation==local.generation && s_v2_capture.revision==local.revision) {
+             ok=v2_capture_mark_playing(&s_v2_capture,local.revision);
+-            s_v2_play_frame=s_v2_play_item.frame;
++            advanced=ok && s_v2_play_item.frame>s_v2_play_frame;
++            if(advanced)s_v2_play_frame=s_v2_play_item.frame;
+         }
+         if(!ok)s_v2_player_failed=true;
+         xSemaphoreGive(s_v2_lock);
+-        if(ok)for(unsigned slot=0;slot<V2_PENDING_CAPTIONS;slot++) {
+-            xSemaphoreTake(s_v2_lock,portMAX_DELAY);
+-            char *caption=NULL;
+-            if(s_v2_pending_frame[slot]<=s_v2_play_item.frame && s_v2_pending_caption[slot] &&
+-               s_v2_pending_generation[slot]==local.generation && s_v2_pending_revision[slot]==local.revision) {
+-                caption=s_v2_pending_caption[slot];s_v2_pending_caption[slot]=NULL;
+-            }
+-            xSemaphoreGive(s_v2_lock);
+-            if(caption)caption_ui_submit(caption,local.generation);
+-        }
++        /* One notification per newly submitted WAV, never per caption.
++         * No LVGL, allocation, reads of text or waits for display space. */
++        if(advanced)caption_ui_played(local.generation,local.revision,s_v2_play_item.frame);
+         memset(s_v2_play_item.data,0,s_v2_play_item.size);
+         xSemaphoreTake(s_v2_lock,portMAX_DELAY);
+         s_v2_player_busy=false;
+@@ -498,6 +471,8 @@
+     uint32_t frames=0;bool output=false,complete=false;
+     cancel->response=true;
+     s_v2_output_context=*cancel;s_v2_output_id=t->id;
++    s_v2_last_audio_frame=0;
++    caption_ui_prepare(cancel->generation,t->id.revision);
+     s_v2_player_failed=false;s_v2_play_frame=0;s_v2_queued_pcm=false;s_v2_output_active=true;
+     while(!v2_cancelled(cancel)) {
+         uint8_t h[5];if(!v2_read(t,h,sizeof(h)))break;
+@@ -509,7 +484,7 @@
+             if(!j)break;
+             if(h[0]=='M' && !v2_cancelled(cancel)) {
+                 const cJSON *search=cJSON_GetObjectItemCaseSensitive(j,"search");
+-                if(cJSON_IsBool(search))caption_ui_search(cancel->generation,t->id.revision,cJSON_IsTrue(search));
++                if(cJSON_IsBool(search))caption_ui_search(cancel->generation,t->id.revision,cJSON_IsTrue(search),s_v2_last_audio_frame);
+             }
+             if(h[0]=='D') {
+                 cJSON *f=cJSON_GetObjectItemCaseSensitive(j,"frames");
+@@ -530,14 +505,13 @@
+             uint8_t count[8];if(n<16 || !v2_read(t,count,8))break;
+             uint64_t size=0;for(unsigned i=0;i<8;i++)size=(size<<8)|count[i];
+             if(size>512 || size!=n-16)break;
+-            char *text=heap_caps_malloc((size_t)size+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+-            if(!text || !v2_read(t,text,(size_t)size)){free(text);break;}
+-            text[size]=0;
+-            if(caption_text_valid(text,(size_t)size) && !v2_cancelled(cancel)) {
+-                if(!v2_caption_received(text,s_v2_last_audio_frame)) {
+-                    ESP_LOGE(TAG,"v2:caption_capacity");break;
+-                }
+-            } else free(text);
++            char *text=s_v2_work->caption;
++            if(!v2_read(t,text,(size_t)size))break;
++            /* Caption loss or lack of display memory must not terminate audio. */
++            if(size && s_v2_last_audio_frame && !v2_cancelled(cancel))
++                (void)caption_ui_enqueue(cancel->generation,t->id.revision,
++                                         s_v2_last_audio_frame,text,(size_t)size);
++            memset(text,0,(size_t)size);
+             frames++;continue;
+         }
+         if(len!=n-8 || len<WAV_STREAM_HEADER_BYTES)break;
+@@ -568,11 +542,11 @@
+         vTaskDelay(1);
+     }
+     complete=complete && !v2_cancelled(cancel) && !s_v2_player_failed;
++    if(!complete)caption_ui_end(cancel->generation,t->id.revision,false);
+     s_v2_output_active=false;
+     while(s_v2_player_busy)vTaskDelay(1);
+     xSemaphoreTake(s_v2_lock,portMAX_DELAY);
+     xQueueReset(s_v2_play_queue);
+-    for(unsigned i=0;i<V2_PENDING_CAPTIONS;i++){free(s_v2_pending_caption[i]);s_v2_pending_caption[i]=NULL;s_v2_pending_frame[i]=0;}
+     xSemaphoreGive(s_v2_lock);
+     if(complete && output) {
+         tx_dma_fence_t fence;uint64_t completed_seq=0;
+@@ -593,11 +567,14 @@
+             if(complete)public_pcm_response_event(3U);
+ #endif
+         }else complete=false;
++        if(!complete)caption_ui_end(cancel->generation,t->id.revision,false);
+         /* DMA completion does not clear acoustic state. Quiet is measured
+          * while the existing near-speech detector remains interruptible. */
+         s_v2_tail_quiet_frames=0;s_v2_tail=true;deadline=esp_timer_get_time()+3000000;
+         while(!v2_cancelled(cancel) && s_v2_tail_quiet_frames<4 && esp_timer_get_time()<deadline)vTaskDelay(1);
+-        bool tail_timeout=!v2_cancelled(cancel) && s_v2_tail_quiet_frames<4;
++        bool tail_cancelled=v2_cancelled(cancel);
++        if(tail_cancelled)caption_ui_end(cancel->generation,t->id.revision,false);
++        bool tail_timeout=!tail_cancelled && s_v2_tail_quiet_frames<4;
+         s_v2_tail=false;
+         if(tail_timeout) {
+             ESP_LOGE(TAG,"v2:tail_unresolved capture_recovery=1");
+@@ -606,10 +583,12 @@
+     }
+     if(!complete && s_response_playback_started_us>0)
+         (void)v2_post_event("{\"seq\":3,\"kind\":\"interrupted\"}");
+-    caption_ui_search(cancel->generation,t->id.revision,false);
++    caption_ui_search(cancel->generation,t->id.revision,false,0);
+     if(output)duplex_audio_end_playback();
+     if(!complete)bsp_audio_tx_cancel(cancel->generation);
+-    caption_ui_cancel(cancel->generation);s_response_playback_started_us=0;
++    /* Recheck cancellation after DMA/tail; a barge-in must never linger. */
++    caption_ui_end(cancel->generation,t->id.revision,complete && output && !v2_cancelled(cancel));
++    s_response_playback_started_us=0;
+ #ifdef VOICE_PUBLIC_PCM_INJECTION
+     public_pcm_response_event(complete?4U:5U);
+ #endif
