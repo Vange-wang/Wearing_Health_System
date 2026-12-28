@@ -116,6 +116,7 @@ vad = None
 pipeline = None
 knowledge = None
 health_store = None
+_reading_voice = None
 alert_outbox = None
 wechat_pusher = None
 # One BOX-3 owns ASR/LLM/TTS at a time. Acquisition is always non-blocking so
@@ -141,6 +142,8 @@ def _resolve_voice_v2():
     if _voice_v2_service is None:
         if _voice_v2_asr is None or lightweight_llm is None or tts is None:
             return None
+        from .voice_review import HermesReview
+        reviewer = HermesReview(cfg.lightweight_api_key()) if getattr(cfg, "voice_v2_hermes_review", False) else None
         _voice_v2_service = VoiceV2Service(
             _voice_v2_asr, lightweight_llm, tts,
             limits=VoiceV2Limits(**cfg.voice_v2_limits),
@@ -149,7 +152,11 @@ def _resolve_voice_v2():
             search_ack=_voice_v2_search_ack,
             dialogue_tts=_voice_v2_dialogue_tts,
             local_tts=_voice_v2_local_tts,
+            memory_review=reviewer,
+            box_data=lambda: (health_store, _reading_voice),
         )
+        if reviewer and _voice_v2_service.personal:
+            reviewer.warm(delay=5)
     return _voice_v2_service
 
 app.include_router(make_voice_v2_router(_resolve_voice_v2))
@@ -191,7 +198,8 @@ async def startup():
     global asr, streaming_asr, llm, lightweight_llm, tts, vad, pipeline, knowledge, health_store
     global alert_outbox, wechat_pusher
     global _startup_resources, _voice_v2_asr, _voice_v2_dialogue_tts
-    global _voice_v2_local_tts, _voice_v2_service
+    global _voice_v2_local_tts, _voice_v2_service, _reading_voice
+    _reading_voice = None
     _voice_v2_service = _voice_v2_local_tts = None
     _voice_v2_dialogue_tts = None
     if cfg.voice_v2_enabled and cfg.weather_enabled:
@@ -427,6 +435,26 @@ async def startup():
         )
 
 
+    # Never wait for or switch ordinary replies to the private measurement voice.
+    if cfg.voice_v2_enabled:
+        if _voice_v2_local_tts is not None:
+            _reading_voice = _voice_v2_local_tts
+        else:
+            _background_task(_prepare_reading_voice())
+
+
+async def _prepare_reading_voice():
+    global _reading_voice
+    try:
+        from .local_voice import load_local_voice
+        local = await _startup_resources.call(load_local_voice, cfg)
+        if await local.probe():
+            _reading_voice = local
+            logger.info("BOX private reading voice ready")
+    except Exception as exc:
+        logger.warning("BOX readings on screen only: %s", type(exc).__name__)
+
+
 async def shutdown():
     """Stop background LLM activity and close reusable HTTP connections."""
     from .weather_dns import cache as weather_dns_cache
@@ -516,11 +544,14 @@ def health():
     "/api/v1/health/data",
     dependencies=[Depends(require_device_token)],
 )
-def health_data(data: HealthDataIn):
+def health_data(data: HealthDataIn, request: Request):
     """BOX-3 上报健康数据 → 缓存 + 阈值判定（BLE 立项 P3）。"""
     if health_store is None:
         return _err(503, "service_unavailable", "健康数据模块未初始化")
     try:
+        svc = _voice_v2_service
+        if svc and (packet_nodes := request.headers.get("x-box-nodes")):
+            svc.nodes.accept(svc.store.session,packet_nodes)
         status = health_store.update(data.hr, data.spo2, data.seq, data.flags, data.quality,
                                      source_epoch=data.source_epoch, source_index=data.source_index,
                                      source_age_ms=data.source_age_ms)

@@ -1,12 +1,11 @@
 """voice-bridge 长期 RAG 测试（Spec §7，T1~T9）。
 
 T1~T5、T9：mock/单元（无外部依赖）。
-T6/T7/T8：真实集成，需 DEEPSEEK_API_KEY / Hermes / 网络，默认 skip。
+T6 使用 scripts/voice_suite.py 运行真实集成。
 """
 import io
 import json
 import math
-import os
 import struct
 import sys
 import wave
@@ -239,55 +238,20 @@ def test_t9_knowledge_reload(tmp_path):
 
 
 # ---------- T6 真实集成（资源缺失时 skip） ----------
-def _has_deepseek_key() -> bool:
-    if os.environ.get("DEEPSEEK_API_KEY"):
-        return True
-    env_file = BASE_DIR / ".env"
-    return env_file.exists() and "DEEPSEEK_API_KEY" in env_file.read_text(encoding="utf-8")
-
-
-def _hermes_ready() -> bool:
-    if not os.environ.get("HERMES_E2E"):
-        return False
-    key = os.environ.get("HERMES_API_KEY")
-    if not key:
-        env_file = BASE_DIR / ".env"
-        if env_file.exists():
-            for line in env_file.read_text(encoding="utf-8").splitlines():
-                if line.startswith("HERMES_API_KEY="):
-                    key = line.split("=", 1)[1].strip().strip('"').strip("'")
-    if not key:
-        return False
-    import urllib.request
-
-    try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:8780/health", headers={"Authorization": f"Bearer {key}"}
-        )
-        return urllib.request.urlopen(req, timeout=3).status == 200
-    except Exception:
-        return False
-
-
-@pytest.mark.skipif(not _has_deepseek_key(), reason="需 DEEPSEEK_API_KEY")
-def test_t6_lightweight_open_ms():  # 真实集成（稳态：暖机后）
-    from fastapi.testclient import TestClient
-    from app.main import app
-
-    with TestClient(app) as c:
-        c.headers.update({"X-Device-Token": app.state.device_auth.token})
-        # 暖机：首次请求付 DeepSeek 冷连接 + 字典加载成本
-        c.post("/api/v1/voice/chat/stream",
-               files={"audio": ("s.wav", make_speech_wav(2.0), "audio/wav")})
-        resp = c.post(
-            "/api/v1/voice/chat/stream",
-            files={"audio": ("speech.wav", make_speech_wav(2.0), "audio/wav")},
-        )
+def test_t6_lightweight_open_ms(voice_turn, request):
+    warm = voice_turn.ask("请说一句新年祝福。")
+    assert warm.status_code == 200
+    assert json.loads(warm.headers["x-timing"])["llm_backend"] == "deepseek"
+    voice_turn.clear()
+    resp = voice_turn.ask("请说一句新年祝福。")
     assert resp.status_code == 200
     timing = json.loads(resp.headers["x-timing"])
     assert timing["llm_backend"] == "deepseek"
     # v0.4 A5 换 edge：每次新建连接（首句 ~1.3-1.9s）+ 网络波动，延迟线放宽到 6000ms
+    request.node.user_properties.append(("open_ms", timing["open_ms"]))
     assert timing["open_ms"] <= 6000
+    messages = voice_turn.history.snapshot()
+    assert messages and messages[-1]["role"] == "assistant"
 
 
 def test_t7_shared_memory_is_injected_into_lightweight_prompt(tmp_path):
@@ -312,3 +276,20 @@ def test_t7_shared_memory_is_injected_into_lightweight_prompt(tmp_path):
 def test_t8_tool_keyword_routes_to_hermes():
     router = Router(tool_keywords=["查快递"], skill_keywords=[])
     assert router.route("帮我查快递", rag_hit=False) == HERMES
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("请使用记忆工具，永久记住我最喜欢的花是向日葵。", None),
+    ("请查一下我的记忆，我最喜欢的花是什么？", None),
+    ("，。？！的是", None),
+    ("正常心率是多少？", "心率"),
+    ("血氧正常范围", "血氧"),
+    ("睡眠不足怎么办？", "睡眠"),
+])
+def test_knowledge_does_not_capture_personal_memory(query, expected):
+    kb = KnowledgeBase(BASE_DIR / "knowledge")
+    matches = kb.search(query, score_threshold=1.0)
+    if expected is None:
+        assert not matches
+    else:
+        assert matches and matches[0]["doc"]["id"] == expected

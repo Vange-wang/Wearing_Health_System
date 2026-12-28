@@ -78,6 +78,7 @@ class HealthDataStore:
         self._seq: int | None = None
         self._flags: int | None = None
         self._quality: float | None = None
+        self._voice_mask = 0
 
         # 预警状态：连续超阈值计数 + episode/cooldown 事件生成
         self._over_count = 0
@@ -201,6 +202,13 @@ class HealthDataStore:
             self._seq = seq
             self._flags = flags
             self._quality = quality
+            # Match the device panel. A newer rejected sample hides older values
+            # for spoken answers only, without changing the alert state machine.
+            self._voice_mask = 0
+            if (enhanced and .5 <= quality <= 1 and not artifact and source_fresh
+                    and (not flags & 1 or (hr_valid and 20 <= hr <= 250))
+                    and (not flags & 2 or (spo2_valid and 50 <= spo2 <= 100))):
+                self._voice_mask = flags & 3
             if hr_valid:
                 self._hr = hr
                 self._hr_ts = now - source_age
@@ -307,6 +315,17 @@ class HealthDataStore:
         """最近 seconds 秒内是否有有效数据（新鲜度判断）。"""
         hr, spo2 = self.get_fresh_values(seconds)
         return hr is not None or spo2 is not None
+
+    def voice_readings(self):
+        """Atomic, nonblocking snapshot of the last verified sample for speech."""
+        if not self._lock.acquire(blocking=False):
+            return None, None
+        try:
+            hr, oxygen = self._fresh_values_locked(self._monotonic(), min(60, self.data_stale_seconds))
+            return (hr if self._voice_mask & 1 and self._hr_source_verified else None,
+                    oxygen if self._voice_mask & 2 and self._spo2_source_verified else None)
+        finally:
+            self._lock.release()
 
     def _fresh_values_locked(
         self, now: float, seconds: float

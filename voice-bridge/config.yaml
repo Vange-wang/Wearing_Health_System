@@ -87,10 +87,11 @@ weather_fast_path:
 
 # B3 candidate only: disabled until paired firmware and independent acceptance.
 voice_v2:
+  hermes_review: true
   enabled: true
   web_search: true
   # Preloaded at startup, never load a local model on the first user request.
-  asr_engine: "sensevoice"
+  asr_engine: "paraformer"
   seconds: 120
   segments: 16
   chars: 8000

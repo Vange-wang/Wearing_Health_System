@@ -89,6 +89,12 @@ class MiMoLLM(LightweightLLM):
         self.stats = stats
         try:
             options = {"tools": [search_tool]} if search_tool else {}
+            if not search_tool and messages and messages[0]["content"].startswith("GROUND_V2"):
+                options["max_tokens"] = 1280
+            elif getattr(self, "spoken_answer", False) and not require_search:
+                # Applies to the spoken reply, including optional tool selection.
+                # Forced keyword extraction and grounded search have their own budgets.
+                options["max_tokens"] = 4096
             if require_search:
                 options["tool_choice"] = {"type": "function", "function": {"name": search_tool["function"]["name"]}}
             response = self.client.chat.completions.create(
@@ -185,8 +191,10 @@ class DeepSeekVoiceLLM(MiMoLLM):
         base = self._voice_system_prompt(user_text)
         if not getattr(self, "natural_dialogue_style", False):
             return base
+        lead = ("先直接回应，用具体细节展开。" if getattr(self, "spoken_answer", False)
+                else "先直接回应，再说一两句具体的。")
         return base + (
-            "\n说给正在听的人，不要写成给人看的稿子。先直接回应，再说一两句具体的。"
+            "\n说给正在听的人，不要写成给人看的稿子。" + lead +
             "按意思分成自然的短语，用逗号给小停顿，用问号保留真正的反问或追问。"
             "句长可以有变化，不要每句一样长，也别堆语气词、拟声词或固定开场。"
             "不念标题、编号和格式符号。事实、数字和必要提醒照实说，不自行改写数值。"

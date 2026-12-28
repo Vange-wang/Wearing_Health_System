@@ -11,13 +11,11 @@ import wave
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASR_MODEL_DIR = BASE_DIR / "models" / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 
 sys.path.insert(0, str(BASE_DIR))
-from app.main import app  # noqa: E402
 from app.pipeline import StreamingPipeline, decode_frame, encode_frame, FrameTooLargeError  # noqa: E402
 from app.splitter import SentenceBuffer  # noqa: E402
 from app.vad import VADGate  # noqa: E402
@@ -43,20 +41,11 @@ def make_wav(seconds: float = 1.0, rate: int = 16000, loud: bool = False) -> byt
     return buf.getvalue()
 
 
-@pytest.fixture(scope="module")
-def client():
-    with TestClient(app) as c:
-        c.headers.update({"X-Device-Token": app.state.device_auth.token})
-        yield c
-
-
-@pytest.fixture(autouse=True)
-def _readiness(monkeypatch):
-    """v0.3 起 stream 路由先做就绪检查（llm None → 500 config_error）。
-
-    本套件是 v0.2 mock/单元回归，不关心真实后端：把 main.llm / main.asr
-    置为非 None 假身，让用例能走到各自 monkeypatch 的 pipeline。
-    """
+@pytest.fixture
+def client(offline_voice_client, monkeypatch):
+    """Route tests install their own pipeline and do not need a production lifespan."""
+    from app import main
+    from types import SimpleNamespace
     from app.llm import LLMBase
 
     class _FakeLLM(LLMBase):
@@ -70,7 +59,13 @@ def _readiness(monkeypatch):
             return iter([])
 
     monkeypatch.setattr("app.main.llm", _FakeLLM())
-    monkeypatch.setattr("app.main.asr", object())  # 非 None 占位（就绪检查用）
+    monkeypatch.setattr(main, "asr", object())
+    monkeypatch.setattr(main, "streaming_asr", object())
+    monkeypatch.setattr(main, "tts", SimpleNamespace(health=lambda: {
+        "configured_primary": "edge", "active_engine": "edge", "last_probe_ok": True,
+    }))
+    monkeypatch.setattr(main, "pipeline", object())
+    return offline_voice_client
 
 
 # ---------- T1 · health 返回 ok + tts 嵌套对象 + vad 字段（mock） ----------
@@ -265,21 +260,8 @@ def test_t9_stream_full_chain(client, monkeypatch):
 
 
 # ---------- T10 · 真实全链路 → open_ms 墙钟 + 帧可播（需模型+key+网络） ----------
-def _has_llm_key() -> bool:
-    import os
-
-    if os.environ.get("DEEPSEEK_API_KEY"):
-        return True
-    env_file = BASE_DIR / ".env"
-    return env_file.exists() and "DEEPSEEK_API_KEY" in env_file.read_text(encoding="utf-8")
-
-
-@pytest.mark.skip(reason="v0.3 起 LLM 后端=Hermes（A1 彻底停用 DeepSeek）；真实全链路验收见 test_v03.py::test_t4")
-def test_t10_real_full_chain(client):
-    resp = client.post(
-        "/api/v1/voice/chat/stream",
-        files={"audio": ("speech.wav", make_wav(2.0, loud=True), "audio/wav")},
-    )
+def test_t10_real_full_chain(voice_turn):
+    resp = voice_turn.ask("请只回答早上好。")
     # 真实集成必须 200，不得接受 400/502 假阳性（Spec C3）
     assert resp.status_code == 200
     timing = json.loads(resp.headers["x-timing"])

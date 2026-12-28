@@ -35,3 +35,8 @@ Thumbs.db
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Local deployment dependencies and isolated firmware output
+/voice-bridge/vendor/
+*.obj
+/recovery/box3/2026-12-28-running/build/

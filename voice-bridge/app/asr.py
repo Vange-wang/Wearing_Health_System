@@ -110,6 +110,41 @@ class SherpaOnnxASR(ASRBase):
         return text
 
 
+class ParaformerASR(ASRBase):
+    """Offline BOX V2 provider. No model download or persistent audio."""
+    name = "paraformer"
+    model = "box-paraformer-v1"
+    sample_rate = 16000
+
+    def __init__(self):
+        from .config import BASE_DIR
+        folder = BASE_DIR / "models" / self.model
+        graph, tokens = folder / "model.int8.onnx", folder / "tokens.txt"
+        if not graph.is_file() or not tokens.is_file():
+            raise ASRModelLoadError("Missing local Paraformer assets")
+        try:
+            import sherpa_onnx
+            cpus = _available_cpus()
+            self.recognizer = sherpa_onnx.OfflineRecognizer.from_paraformer(
+                paraformer=str(graph), tokens=str(tokens),
+                num_threads=6 if cpus >= 16 else 4 if cpus >= 8 else min(cpus, 2), debug=False,
+            )
+        except Exception as exc:
+            raise ASRModelLoadError("Paraformer initialization failed") from exc
+
+    def transcribe(self, wav_path: Path) -> str:
+        samples = read_wav_16k_mono(wav_path, self.sample_rate)
+        try:
+            if len(samples) < 400:
+                raise ASRError("no_signal")
+            stream = self.recognizer.create_stream()
+            stream.accept_waveform(self.sample_rate, samples)
+            self.recognizer.decode_stream(stream)
+            return stream.result.text.strip()
+        finally:
+            samples.fill(0)
+
+
 def create_asr(cfg) -> ASRBase:
     """工厂：按 config 创建 ASR 实例（当前仅 sherpa-onnx，换引擎改这里）。"""
     if getattr(cfg, "asr_engine", "sherpa") == "mimo":

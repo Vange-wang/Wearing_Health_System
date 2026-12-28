@@ -105,7 +105,9 @@ def _run_service(paths, role, owner, *, fixture=False,intent_generation=None,att
             # memory source or any existing server. Its actual main/handlers run.
             http.server.ThreadingHTTPServer=ManagedServer
             script=__import__("pathlib").Path.home()/".hermes/scripts/memory_server.py"
-            runpy.run_path(str(script),run_name="__main__")
+            from app.voice_facts import serve
+            from app.config import load_config
+            serve(script, load_config().llm_api_key())
         else:raise ValueError("unsupported fixed service role")
     finally:pipe.close()
     return 0

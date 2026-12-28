@@ -181,23 +181,10 @@ class FakeASR_placeholder(ASRBase):
 
 
 # ---------- T2 · /voice/stream 真实链路（PCM → 流式 ASR → 帧） ----------
-def _has_resources() -> bool:
-    if not STREAM_MODEL.exists():
-        return False
-    env_file = BASE_DIR / ".env"
-    return env_file.exists() and "DEEPSEEK_API_KEY" in env_file.read_text(encoding="utf-8")
-
-
-@pytest.mark.skipif(not _has_resources(), reason="需流式模型 + DeepSeek key")
-def test_t2_voice_stream_endpoint():
-    from fastapi.testclient import TestClient
-    from app.main import app
-
+def test_t2_voice_stream_endpoint(voice_turn):
     pcm = wav_pcm(TEST_WAV)
-    with TestClient(app) as c:
-        c.headers.update({"X-Device-Token": app.state.device_auth.token})
-        r = c.post("/api/v1/voice/stream", content=pcm,
-                   headers={"Content-Type": "application/octet-stream"})
+    r = voice_turn.client.post("/api/v1/voice/stream", content=pcm,
+                               headers={"Content-Type": "application/octet-stream"})
     assert r.status_code == 200
     body = r.content
     frames = []

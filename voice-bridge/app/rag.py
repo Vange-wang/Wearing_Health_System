@@ -15,6 +15,10 @@ logger = logging.getLogger("voice-bridge.rag")
 _K1 = 1.5
 _B = 0.75
 
+# A punctuation-only match must not divert voice commands into a health article.
+# Filter once at build time, retaining the existing document length normalization.
+_STOP = frozenset(("的", "是", "了", "吗", "呢", "吧", "啊", "有", "和", "我", "你", "在"))
+
 
 def tokenize(text: str) -> list[str]:
     """中文分词（jieba，纯 Python）。"""
@@ -47,6 +51,7 @@ class BM25Index:
         self._idf = {
             w: math.log(1 + (self._n - df + 0.5) / (df + 0.5))
             for w, df in self._df.items()
+            if w not in _STOP and any(c.isalnum() for c in w)
         }
 
     def search(self, query: str, top_k: int = 3) -> list[dict]:

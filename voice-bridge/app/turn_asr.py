@@ -1,18 +1,21 @@
 """Per-turn ASR adapter; private RAM input and real worker lifetime ownership."""
 import asyncio
 import numpy as np
-from .asr import SherpaOnnxASR, ASRError
+from .asr import SherpaOnnxASR, ParaformerASR, ASRError
 from .mimo_asr import MiMoBufferedASR
 from .input_qualification import pcm_has_signal, meaningful_text
 
 class TurnASR:
     def __init__(self,provider):
-        if type(provider) not in (SherpaOnnxASR,MiMoBufferedASR):
+        if type(provider) not in (SherpaOnnxASR,ParaformerASR,MiMoBufferedASR):
             raise ValueError('unsupported bounded turn ASR provider')
         self.provider=provider
 
     async def recognize(self,pcm):
         if len(pcm)>480000 or not pcm_has_signal(pcm):raise ASRError('no_signal')
+        # A complete 25 ms feature window is required by the local predictor.
+        if type(self.provider) is ParaformerASR and len(pcm)<800:
+            raise ASRError('no_signal')
         if type(self.provider) is MiMoBufferedASR:
             stream=self.provider.create_stream()
             stream.pcm.extend(pcm)
@@ -47,6 +50,10 @@ class TurnASR:
 def select_turn_asr(config,existing):
     engine=config.voice_v2_asr_engine
     if engine=='configured':return existing
+    if engine=='paraformer':
+        return existing if type(existing) is ParaformerASR else ParaformerASR()
     if engine=='sensevoice':
         return existing if type(existing) is SherpaOnnxASR else SherpaOnnxASR(config.asr_model_dir,16000)
+    if engine!='mimo':
+        raise ValueError('unsupported turn ASR engine')
     return existing if type(existing) is MiMoBufferedASR else MiMoBufferedASR(480000,config.asr_mimo_timeout)

@@ -5,6 +5,7 @@ ISSUE-0010：会话级路由记忆——上轮慢路径（查天气等）时，�
 （「深圳的呢」）延续慢路径，避免跌回轻量通道 DeepSeek 裸模型编造实时数据。
 """
 import logging
+import re
 import time
 
 logger = logging.getLogger("voice-bridge.router")
@@ -73,6 +74,14 @@ CONTEXT_PHRASES = (
 )
 
 
+_REPEATED_ONE = re.compile(r"^((?:请你?|麻烦你?)?(?:帮我|给我|替我)?[查找看搜])一一下")
+
+
+def normalize_lookup(text):
+    # Keep names, quotations and other repeated numbers intact.
+    return _REPEATED_ONE.sub(r"\1一下", text, count=1) if "一一下" in text else text
+
+
 class Router:
     def __init__(self, tool_keywords: list[str], skill_keywords: list[str],
                  data_keywords: list[str] | None = None,
@@ -89,6 +98,7 @@ class Router:
     def normalize_asr(self, text: str) -> str:
         """ASR 近音词归一（路由前调用）：血氧的同音误识别（血阳/学养/学样）归一为血氧。
         血压语义不同，不在归一表内。"""
+        text = normalize_lookup(text)
         for wrong, right in self.asr_normalize.items():
             if wrong in text:
                 text = text.replace(wrong, right)

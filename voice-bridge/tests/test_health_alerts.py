@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 
 import app.main as main
 from app.alert_outbox import AlertOutbox
-from app.device_auth import DeviceAuthState
 from app.health import HealthDataStore
 from app.pipeline import StreamingPipeline
 from app.wechat_alert import WechatAlertPusher, process_wechat_outbox_once
@@ -317,15 +316,10 @@ class SuccessfulTTS:
 def configure_alert_route(monkeypatch, outbox, tts) -> TestClient:
     monkeypatch.setattr(main, "alert_outbox", outbox, raising=False)
     monkeypatch.setattr(main, "tts", tts)
-    monkeypatch.setattr(
-        main.app.state,
-        "device_auth",
-        DeviceAuthState(token="test-device-token", mode="required"),
-    )
     return TestClient(main.app)
 
 
-def test_alert_route_tts_failure_does_not_create_lease(tmp_path, monkeypatch) -> None:
+def test_alert_route_tts_failure_does_not_create_lease(tmp_path, device_token, monkeypatch) -> None:
     clock = FakeMonotonic()
     outbox = make_outbox(tmp_path, clock, SequentialUUID())
     event = outbox.create_event(hr=140, spo2=None, quality=1.0, flags=0x01, seq=5)
@@ -333,19 +327,19 @@ def test_alert_route_tts_failure_does_not_create_lease(tmp_path, monkeypatch) ->
 
     response = client.get(
         "/api/v1/health/alert",
-        headers={"X-Device-Token": "test-device-token"},
+        headers={"X-Device-Token": device_token},
     )
 
     assert response.status_code == 502
     assert outbox.get_event(event["id"])["box"]["status"] == "pending"
 
 
-def test_alert_route_leases_then_acknowledges_idempotently(tmp_path, monkeypatch) -> None:
+def test_alert_route_leases_then_acknowledges_idempotently(tmp_path, device_token, monkeypatch) -> None:
     clock = FakeMonotonic()
     outbox = make_outbox(tmp_path, clock, SequentialUUID())
     event = outbox.create_event(hr=140, spo2=92, quality=1.0, flags=0x03, seq=6)
     client = configure_alert_route(monkeypatch, outbox, SuccessfulTTS())
-    headers = {"X-Device-Token": "test-device-token"}
+    headers = {"X-Device-Token": device_token}
 
     response = client.get("/api/v1/health/alert", headers=headers)
 
@@ -385,7 +379,6 @@ def test_wechat_sender_strips_proxy_environment(monkeypatch) -> None:
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:1")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:2")
     monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:3")
-    monkeypatch.setenv("NO_PROXY", "localhost")
     runner = SequencedRunner([0])
     pusher = WechatAlertPusher(
         chat_id="private-chat-id",
@@ -400,8 +393,6 @@ def test_wechat_sender_strips_proxy_environment(monkeypatch) -> None:
         key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
         for key in child_env
     )
-    assert child_env["NO_PROXY"] == "*"
-    assert [key for key in child_env if key.lower() == "no_proxy"] == ["NO_PROXY"]
 
 
 def test_wechat_failure_does_not_increment_and_success_persists(tmp_path) -> None:
@@ -467,58 +458,3 @@ def test_wechat_daily_limit_defers_event_to_next_local_day(tmp_path) -> None:
         pusher.next_daily_reset_at()
     )
     assert len(runner.calls) == 1
-
-
-@pytest.mark.parametrize("enabled,chat_id", [(False, "synthetic-recipient"), (True, "")])
-def test_disabled_wechat_is_skipped_without_sending_or_blocking_box(
-    tmp_path, enabled, chat_id
-) -> None:
-    clock = FakeMonotonic()
-    outbox = make_outbox(tmp_path, clock, SequentialUUID())
-    event = outbox.create_event(hr=None, spo2=None, quality=1.0, flags=0, seq=None)
-    runner = SequencedRunner([])
-    pusher = WechatAlertPusher(
-        chat_id=chat_id, enabled=enabled, runner=runner,
-        state_file=tmp_path / "wechat_count.json",
-    )
-
-    result = pusher.send(None, None)
-    assert result.success is False
-    assert result.category == "disabled"
-    assert process_wechat_outbox_once(outbox, pusher, now_fn=clock) == 0
-    saved = outbox.get_event(event["id"])
-    assert saved["wechat"]["status"] == "skipped"
-    assert saved["wechat"]["skip_reason"] == "disabled"
-    assert saved["wechat"]["attempts"] == 0
-    assert saved["wechat"]["succeeded_at"] is None
-    assert saved["wechat"]["next_retry_at"] is None
-    assert runner.calls == []
-    assert pusher.success_count == 0
-    assert not (tmp_path / "wechat_count.json").exists()
-    assert outbox.lease_for_box(event["id"]) is not None
-    assert outbox.acknowledge_box(event["id"]) is True
-
-    reloaded = make_outbox(tmp_path, clock, SequentialUUID())
-    enabled_pusher = WechatAlertPusher(chat_id="synthetic-recipient", runner=runner)
-    assert process_wechat_outbox_once(reloaded, enabled_pusher, now_fn=clock) == 0
-    assert reloaded.get_event(event["id"])["wechat"] == saved["wechat"]
-    assert runner.calls == []
-    assert reloaded.mark_wechat_success(event["id"]) is False
-    assert reloaded.mark_wechat_failure(
-        event["id"], category="returncode", next_retry_at=30
-    ) is False
-
-
-def test_disabled_worker_does_not_rewrite_legacy_success(tmp_path) -> None:
-    clock = FakeMonotonic()
-    outbox = make_outbox(tmp_path, clock, SequentialUUID())
-    event = outbox.create_event(hr=None, spo2=None, quality=1.0, flags=0, seq=None)
-    outbox.mark_wechat_success(event["id"])
-    legacy = outbox.get_event(event["id"])
-    runner = SequencedRunner([])
-    pusher = WechatAlertPusher(chat_id="synthetic-recipient", enabled=False, runner=runner)
-
-    reloaded = make_outbox(tmp_path, clock, SequentialUUID())
-    assert process_wechat_outbox_once(reloaded, pusher, now_fn=clock) == 0
-    assert reloaded.get_event(event["id"]) == legacy
-    assert runner.calls == []

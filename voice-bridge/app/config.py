@@ -34,11 +34,14 @@ class Config:
             raise ConfigError('invalid voice_v2.speaker')
         if type(self.voice_v2_speed) not in (int, float) or not 0.8 <= self.voice_v2_speed <= 1.2:
             raise ConfigError('invalid voice_v2.speech_speed')
+        self.voice_v2_hermes_review = v2.get("hermes_review", False)
+        if type(self.voice_v2_hermes_review) is not bool:
+            raise ConfigError("invalid voice_v2.hermes_review")
         self.voice_v2_web_search = v2.get('web_search', False)
         if type(self.voice_v2_web_search) is not bool:
             raise ConfigError('voice_v2 web_search must be boolean')
         self.voice_v2_asr_engine = v2.get('asr_engine', 'configured')
-        if self.voice_v2_asr_engine not in ('configured','sensevoice','mimo'):
+        if self.voice_v2_asr_engine not in ('configured','sensevoice','paraformer','mimo'):
             raise ConfigError('invalid voice_v2 ASR engine')
         if type(self.voice_v2_enabled) is not bool:
             raise ConfigError('voice_v2 enabled must be boolean')

@@ -1,10 +1,27 @@
-# 当前运行源码（2026-11-17同步）
+# 语音桥 · 2026-12-28
 
-本目录运行源码来自回退提交64bc1b99，与本机业务代码一致。BOX3现行入口为 `app.main:app`，由 `service_control.service_host` 管理，默认端口8710。v2链路使用本机SenseVoice，接收音频后进行聊天、天气或网页搜索选路，再生成音频、字幕和搜索元数据。
+Windows 环境下，服务管理器托管 `app.main:app`，默认端口 8710。运行中的 V2 使用本地 Paraformer、DeepSeek、Hermes 记忆接口和晓晓。语音操作与检测件数据由专用路径处理。网页入口见[声迹](observer/)。
 
-依赖见requirements文件，模型与凭据需要本机另行配置。DeepSeek及微信iLink按项目要求直连。配置中的本机路径需要按部署环境设置。以下较早的架构和启动说明保留作为参考，具体当前入口以代码和[版本导航](../docs/versions.md)为准，其中历史延迟数字不代表本次验收。
+## 部署前准备
 
----
+1. 使用 Python 3.11，在本目录创建 `venv`。将 Edge TTS 7.3.1 的原始 wheel 放到 `vendor/`，文件名和 SHA-256 见 [requirements-edge-731.txt](requirements-edge-731.txt)。安装时按现有依赖锁和部署环境校验。运行声迹还需其本地依赖。
+2. 通过本机环境变量或受保护的 `.env` 设置 `DEVICE_TOKEN`、`HERMES_API_KEY` 和 `DEEPSEEK_API_KEY`。设备令牌需与 BOX 的本地配置匹配。DeepSeek 与微信 iLink 直连。按 [config.yaml](config.yaml) 连接本地服务。Hermes 后台记忆提议需要本机 Hermes 环境，路径见 [voice_review.py](app/voice_review.py)。
+3. 模型与固定语音资源位于 `models/`，未提交到 Git。保留配置中的 SenseVoice 和流式 Zipformer 模型。V2 还需要下表中的定制模型，可从已验证的本机部署目录复制。没有定制模型时，可在具备 SenseVoice 资源的开发环境将 `voice_v2.asr_engine` 显式配置为 `sensevoice`，识别效果会与运行版不同。
+4. [本地读数音色](scripts/install_local_voice.py)用于设备读数。[固定短句生成脚本](scripts/build_prompt_bank.py)需要新的输出目录与单独报告路径。保留已有的 `box3-prompts-v1` 目录。普通回答仍使用晓晓。
+5. 在已有管理器环境中通过[声迹](observer/)启动服务。观察服务就绪、设备会话注册及播放回执。请勿同时手动启动另一份服务进程。
+
+| models/box-paraformer-v1 内文件 | 运行版 SHA-256 |
+| --- | --- |
+| model.int8.onnx | `ec2a157cbeaef6c9fae593da46ec5247d578d18af90f23b1fb435193fa43c678` |
+| tokens.txt | `4b2d964e18b9cf139b473003b6698fb2ed9a2a5ec55b93daa677b28f578897aa` |
+
+## 验证
+
+[合成中断与分步回答回归](tests/test_unheard_recovery.py)使用模拟数据。完整集成测试入口是 [scripts/voice_suite.py](scripts/voice_suite.py)，需要隔离的账户目录、模型和相应外部服务。切勿将真实记忆作为测试数据。
+
+## 早期架构与历史测量
+
+以下内容保留供追溯，当前部署以本页顶部和配置文件为准。
 
 # voice-bridge（语音桥服务 · 长期 RAG）
 
@@ -50,7 +67,7 @@ hermes config set API_SERVER_KEY <强密钥>
 
 ```bash
 # 1. 建 venv（Python 3.11）
-C:\Users\86166\AppData\Local\Programs\Python\Python311\python.exe -m venv venv
+py -3.11 -m venv venv
 
 # 2. 装依赖（运行依赖 + 冒烟测试依赖）
 venv\Scripts\python -m pip install -r requirements.txt

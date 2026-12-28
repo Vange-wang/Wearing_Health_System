@@ -1,0 +1,46 @@
+{
+  "espressif__esp-box-3/audio_tx_observer.c": [
+    null,
+    "3fe338a77d82c5fafba0731130f8aeac7356cb9d083d245adaa1a583a4213a11"
+  ],
+  "espressif__esp-box-3/CMakeLists.txt": [
+    "01994dadc504a1e9bfe413857205844390725038eab2c51c8d40d36925bfe2b0",
+    "a870f4acc5fe9f86ec69f88bcd587d74eb577d5d70983bfdfd392569b0e3ee85"
+  ],
+  "espressif__esp-box-3/esp-box-3.c": [
+    "137e5d19abf700d6590463ec683a667124f564729c3430c9d1f35b9e56500fd2",
+    "6aa732af585ca92479a97d760e2f2cf0adac77d1af611ec6a2833c4fe9dd985d"
+  ],
+  "espressif__esp-box-3/esp-box-3_idf5.c": [
+    "0b2c0fa7d6d6767f149c30c61145f53b91f7c0741e01d03c9c5d37fdec2ee339",
+    "e806e687e396043db14371fe3c2c0f70131301eecabe2eeb4aff07e2c2168a46"
+  ],
+  "espressif__esp-box-3/include/bsp/audio_tx_observer.h": [
+    null,
+    "a10042f5a739d4b5add19f7b32adcf800b85e580dcd7cfda1d3d34642f54279d"
+  ],
+  "espressif__esp_codec_dev/device/es7210/es7210.c": [
+    "8c741993683579ffbffd05a227533f4a54d086921de8ed99ff6c12f6574d5921",
+    "917c0b28de055fa11366d36df55774ec3321dc9fb31333c007fc74706d638134"
+  ],
+  "espressif__esp_codec_dev/device/es8311/es8311.c": [
+    "372fb0395bbf6f1f7e1b7c03f577cb5f15bcac350977f39b3734306a986f4268",
+    "9f2cd2f4c646686fada06ec7c7c27934acb338fdcd0824616247a0b20b035463"
+  ],
+  "espressif__esp_codec_dev/esp_codec_dev.c": [
+    "adeaea5da986ad5984d5f8e7d4c44f5a708c1e8fa38d3c7697dcea4eca292b22",
+    "f2a8e31d8255cd193ed2f1cf793d72723a99f99250d0e153f92f8979a096189c"
+  ],
+  "espressif__esp_codec_dev/platform/audio_codec_data_i2s.c": [
+    "f651496e4c27f323a2c6ca87422cff2ad534ed82156dcd5ce7c0908c0a169cd5",
+    "f21c4e983e576c4af774de8e63cfb31d57462f63620772f0b27412b76c712302"
+  ],
+  "espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c": [
+    "4a1bcfd9088b6216ff33509dfc15c86886426d545012568e2f21f77239c3b0f0",
+    "4c462eec57c4b95d8aa999ddea7d30c01d732e933c7ecf04c80c4b71f3f4ab25"
+  ],
+  "lvgl__lvgl/src/libs/lodepng/lv_lodepng.c": [
+    "cfd18d2cf1d0051cbdc95689e69c049d3641104fd09479bf5979259034242b44",
+    "ee44b6d5c50b03221508c2eeef2c72365305dc4aeeeff86bc4fc28b3919def0f"
+  ]
+}

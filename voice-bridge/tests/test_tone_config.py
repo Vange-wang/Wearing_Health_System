@@ -5,10 +5,15 @@ from app.llm import HEALTH_SYSTEM_POLICY, SYSTEM_PROMPT
 from app.tts import create_tts
 
 
-def test_c_tone_config_flows_to_edge_tts(tmp_path) -> None:
+def test_c_tone_config_flows_to_edge_tts(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.config.BASE_DIR", tmp_path)
+    monkeypatch.delenv("WECHAT_PUSH_ENABLED", raising=False)
+    monkeypatch.delenv("DEVICE_AUTH_MODE", raising=False)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        """tts:
+        """health:
+  wechat_push_enabled: false
+tts:
   primary: edge
   edge_voice: zh-CN-XiaoxiaoNeural
   edge_rate: +5%

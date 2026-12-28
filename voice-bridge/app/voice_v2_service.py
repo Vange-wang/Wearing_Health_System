@@ -6,10 +6,15 @@ import re
 import time
 from types import SimpleNamespace
 from .llm import ConversationHistory, TOOL_SENTINEL
+from .memory import MemoryClient
+from .voice_personal import Personal
+from .box_actions import command, guidance
+from .box_nodes import Nodes
 from .voice_web_search import CheckedChat, needs_agent_check
 from .mimo_llm import DeepSeekVoiceLLM
 from .mimo_asr import MiMoBufferedASR
 from .turn_asr import TurnASR
+from .voice_watch import watch
 from .quick_speech import FixedAnswer, PromptBank, fixed_answer
 from .weather import WeatherRouteCandidate, OpenMeteoWeatherSearch
 from .pipeline import SEARCH_STARTED, StreamingPipeline, TimingRecord
@@ -23,6 +28,8 @@ PENDING_ACTION='这项操作需要在完整发言确认后另行提交，当前�
 def is_write_request(text):
     # Read-only questions about a release share the verb with publishing commands.
     if "发布" in text and not re.search(r"(?:帮我|替我|给我|请你|请帮忙|我要|我想).{0,8}发布", text):
+        if re.search(r"(?:最新|刚刚|最近|何时|什么时候|新近|刚|已经)发布|发布(?:了|的|日期|时间|会|吗|日|于|过|什么|哪些)",text) and not re.search(r"^(?:请|给我|帮忙)?发布", text):
+            text = text.replace("发布", "")
         text = re.sub(r"发布(?=了什么|了哪些|了吗|的(?:消息|新闻|公告|版本)|会|日期|时间)", "", text)
     return any(word in text for word in WRITE_INTENTS)
 
@@ -67,7 +74,7 @@ class TurnHistory(ConversationHistory):
 
 
 class VoiceV2Service:
-    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None, dialogue_tts=None, local_tts=None):
+    def __init__(self, asr, model, tts, *, limits=Limits(), weather=False, web_search=False, search_ack=None, dialogue_tts=None, local_tts=None, memory_review=None, box_data=None):
         # Exact classes, not user-controlled names or prompt-only policy.
         # Hermes and subclasses with arbitrary tool methods are rejected.
         if type(model) is not DeepSeekVoiceLLM:
@@ -79,11 +86,17 @@ class VoiceV2Service:
         self.search_ack = search_ack
         self.dialogue_tts = dialogue_tts
         self.local_tts = local_tts
+        self.box_data = box_data
+        self.nodes = Nodes()
         from .config import BASE_DIR
         self.prompts = PromptBank(BASE_DIR / "models" / "box3-prompts-v1")
         if self.search_ack is None:
             self.search_ack = self.prompts.clips.get("正在搜索。")
         self.store=TurnStore(TurnHistory(),limits)
+        self.personal = None
+        if isinstance(getattr(model, "memory", None), MemoryClient):
+            self.personal = Personal(model.memory, memory_review)
+            self.store.on_delivery = self.personal.delivered
         self.initialized=True
         self.recent_requests={}
         self.last_model_report={}
@@ -158,7 +171,9 @@ class VoiceV2Service:
             return variant
         return self.tts
 
-    async def answer(self,text,turn,revision):
+    box_command = staticmethod(command)
+
+    async def answer(self,text,turn,revision, *, box=None):
         if len(self.store.output_leases) >= 2:
             await self.store.wait_output_slot(turn, revision, self.store.output_leases)
         lease=object()
@@ -168,16 +183,30 @@ class VoiceV2Service:
             history._messages.extend(self.store.history.snapshot())
         model=copy.copy(self.model)
         model.conversation_history=history
+        # This candidate may read the local USER profile through _system_prompt.
+        # Only the delivery callback has write access, never provisional LLM extraction.
         model.memory=None
+        personal_line, action = None, None
+        if self.personal and not box:
+            try:
+                personal_line, action = self.personal.plan(text, turn)
+            except (ValueError, OSError):
+                personal_line = "我暂时读不到个人记忆，这次没有修改。"
+
         model.tool_route_configured=False
+        model.spoken_answer=True
         model.direct_weather_configured=self.weather
         backend=model
-        if self.weather:
+        if self.weather and not box:
             backend=WeatherRouteCandidate(model,model,self.weather_search,enabled=True,general_locations=True)
-        weather_target = backend.weather_target(text) if self.weather else None
-        weather_request = weather_target is not None
-        write_request = is_write_request(text)
-        local_line = None if weather_request or write_request else fixed_answer(text)
+        weather_target = backend.weather_target(text) if self.weather and not box else None
+        weather_request = weather_target is not None and not personal_line
+        write_request = not box and not personal_line and is_write_request(text)
+        private_voice = None
+        if box:
+            local_line, private_voice = guidance(box, self.box_data)
+        else:
+            local_line = None if weather_request or write_request else personal_line or fixed_answer(text)
         if write_request:backend=PendingAction(history)
         elif local_line is not None:
             backend = FixedAnswer(history, local_line)
@@ -192,9 +221,14 @@ class VoiceV2Service:
                                    route=lambda *_:LIGHTWEIGHT)
         ordinary_dialogue = not weather_request and not write_request and not isinstance(backend, CheckedChat)
         model.natural_dialogue_style = ordinary_dialogue
-        selected_tts = self._pick_dialogue_tts(ordinary_dialogue)
-        if local_line and local_line in self.prompts.clips:
+        selected_tts = private_voice or self._pick_dialogue_tts(ordinary_dialogue)
+        if private_voice is None and local_line and local_line in self.prompts.clips:
             selected_tts = self.prompts
+        route = (box.route if box else "memory" if personal_line else "weather" if weather_request else "unsupported"
+                 if write_request else "fixed" if local_line else "check" if isinstance(backend,CheckedChat) else "chat")
+        watch.emit(turn,revision,"route",route=route,backend=backend.name,
+                   model=getattr(model,"model",None) if route in ("check","chat","weather") else None,
+                   engine=getattr(selected_tts,"name",type(selected_tts).__name__))
         backend=BoundedAnswer(backend)
         pipe=StreamingPipeline(None,backend,selected_tts,None,sentence_gap_ms=0,
                                max_frame_bytes=256*1024,tts_workers=2,queue_capacity=4,router=router,
@@ -203,7 +237,9 @@ class VoiceV2Service:
         self.outcome('answer','running')
         timing=self._claim_upload(turn,revision,selected_tts)
         timing.captions_enabled=True;timing.private_input=True
-        if selected_tts is self.local_tts:
+        if watch.clients:
+            timing.watch=lambda stage,**kw:watch.emit(turn,revision,stage,**kw)
+        if private_voice is None and selected_tts is self.local_tts:
             timing.fallback_tts = self.tts
         timing.search_ui = getattr(turn,"search_ui_revision",0) == revision
         timing.weather_search_ui = timing.search_ui and bool(weather_target) and weather_target != "?" and not write_request
@@ -221,7 +257,11 @@ class VoiceV2Service:
             messages=history.snapshot()
             if len(messages)<2 or messages[-2].get('content')!=text or messages[-1].get('role')!='assistant':
                 raise TurnError('candidate_history_missing')
-            if self.store.current(turn,revision):turn.draft=(text,messages[-1]['content'])
+            if self.store.current(turn,revision):
+                turn.draft=(text,messages[-1]['content'])
+                watch.emit(turn,revision,"generated",text=turn.draft[1],frames=turn.frame_count,
+                           bytes=turn.expected_tx_bytes,**timing.as_dict())
+                turn.memory_action = (revision, action)
             self.outcome('answer','generated')
         except asyncio.CancelledError:
             self.outcome('answer','cancelled')
@@ -262,6 +302,11 @@ class VoiceV2Service:
         if self._closing_upload:
             await asyncio.gather(self._closing_upload, return_exceptions=True)
         await self.store.close()
+        if self.personal:
+            await asyncio.to_thread(self.personal.pool.shutdown, wait=True)
+            close = getattr(self.personal.review, "close", None)
+            if close:
+                await asyncio.to_thread(close)
         pending=list(self.store.output_leases.values())
         if pending:
             await asyncio.wait_for(asyncio.gather(*(event.wait() for event in pending)),5)

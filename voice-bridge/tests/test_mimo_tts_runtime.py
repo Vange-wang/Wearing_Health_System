@@ -1,7 +1,7 @@
 """Actual MiMo provider/engine/pipeline contracts, fake network and credentials."""
 import array
 import asyncio
-import audioop
+import struct
 import base64
 import io
 import json
@@ -14,6 +14,31 @@ from app import mimo_tts
 from app.pipeline import StreamingPipeline, TimingRecord, decode_frame
 from app.tts import TTSError, TTSEngine, create_tts
 from app.vad import VADGate
+
+
+def reference_pcm(raw):
+    # Independent scalar oracle at output sample positions 3*i/2.
+    samples = [v for (v,) in struct.iter_unpack("<h", raw)]
+    out = bytearray()
+    for pos in range(0, 2 * len(samples) - 1, 3):
+        left, half = divmod(pos, 2)
+        value = (samples[left] + samples[left + half]) // 2
+        out.extend(struct.pack("<h", value))
+    return bytes(out)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 7, 31, 1200])
+def test_mimo_resample_chunk_phase_and_signed_extremes(width):
+    samples = [-32768, 32767, 32767, 0, -32768, -32768, 1, -2, 1, -1, 0] * 111
+    raw = struct.pack(f"<{len(samples)}h", *samples)
+    state = b""
+    pcm = bytearray()
+    for offset in range(0, len(raw), width * 2):
+        block, state = mimo_tts.pcm24_to_16(raw[offset:offset + width * 2], state)
+        pcm.extend(block)
+        assert len(state) <= 4
+        assert len(pcm) == ((min(offset + width * 2, len(raw)) - 2) // 3 + 1) * 2
+    assert pcm == reference_pcm(raw)
 
 
 def fake_http(monkeypatch, *, partial_error=False, blocked=False, block_first=False, status=200):
@@ -58,7 +83,7 @@ def test_stateful_stream_odd_chunks_equals_whole_and_closes(monkeypatch):
             with wave.open(io.BytesIO(segment),"rb") as wav:
                 assert (wav.getframerate(),wav.getnchannels(),wav.getsampwidth())==(16000,1,2)
                 pcm.extend(wav.readframes(wav.getnframes()))
-        expected,_=audioop.ratecv(observed["raw"],2,1,24000,16000,None)
+        expected = reference_pcm(observed["raw"])
         assert bytes(pcm)==expected and len(segments)>=2
         assert len(observed["requests"])==1
         assert all(x.closed for x in observed["sessions"]+observed["responses"])
@@ -154,7 +179,7 @@ def test_concurrent_cancel_does_not_close_other_request_or_mix_pcm(monkeypatch):
         pcm=bytearray()
         for segment in second:
             with wave.open(io.BytesIO(segment),"rb") as wav:pcm.extend(wav.readframes(wav.getnframes()))
-        expected,_=audioop.ratecv(observed["raw"],2,1,24000,16000,None)
+        expected = reference_pcm(observed["raw"])
         assert bytes(pcm)==expected and len(observed["requests"])==2
         assert all(x.closed for x in observed["sessions"]+observed["responses"])
     asyncio.run(exercise())

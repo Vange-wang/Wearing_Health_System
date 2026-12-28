@@ -5,6 +5,7 @@ import hashlib
 import re
 import time
 import secrets
+from .voice_watch import watch
 from .input_qualification import meaningful_text
 from .asr import ASRError
 from .tx_completion import canonical_evidence
@@ -64,6 +65,7 @@ class Turn:
     output_generation: int = 0
     response_claim_revision: int = 0
     search_ui_revision: int = 0
+    box_revision: int = 0
     draft: tuple = None
     event_seq: int = 0
     last_event: tuple = None
@@ -75,6 +77,8 @@ class Turn:
     aborted_audio: bool = False
     prior_receipt_digest: bytes = b''
     output_wait_until: float = 0.0
+    first_pcm_at: float | None = None
+    last_pcm_at: float | None = None
 
     def has_interrupted_receipt(self):
         start = self.events.get(1)
@@ -147,10 +151,28 @@ class TurnStore:
     def touch(self, turn):
         if turn.timer: turn.timer.cancel()
         turn.timer = asyncio.get_running_loop().call_later(
-            self.limits.ttl, self.retire, turn, 'expired')
+            self.limits.ttl, self._expire_idle, turn, turn.revision)
+
+    def _expire_idle(self, turn, revision):
+        # Lazy recheck avoids cancelling and scheduling a timer on every frame.
+        # This is never a delivery receipt. A missing DMA proof cannot commit.
+        if not self.current(turn, revision):
+            return
+        if turn.last_pcm_at is not None and turn.first_pcm_at is not None:
+            loop=asyncio.get_running_loop()
+            end=turn.last_pcm_at+self.limits.ttl
+            if turn.generated:
+                # PCM16 stereo at 16 kHz, streamed ahead of device playback.
+                end=max(end,turn.first_pcm_at+turn.expected_tx_bytes/64000+self.limits.ttl)
+            end=min(end,turn.first_pcm_at+1800)
+            if end > loop.time():
+                turn.timer=loop.call_at(end,self._expire_idle,turn,revision)
+                return
+        self.retire(turn,'expired',failed_output=True)
 
     def retire(self, turn, reason='cancelled', *, cancel_candidate=True, failed_output=False):
         if not turn.active: return
+        watch.emit(turn,turn.revision,'end',reason=reason,frames=turn.frame_count)
         turn.active = False
         self.output_changed()
         turn.retired_at = time.monotonic()
@@ -183,7 +205,7 @@ class TurnStore:
         self.retired.pop((turn.session,turn.number),None)
 
     def save_input(self,turn):
-        if not turn.user_saved:
+        if not turn.user_saved and turn.box_revision != turn.revision:
             texts=[s.text for s in turn.segments.values()]
             if texts and all(texts):
                 self.history.remember_input('\n'.join(texts))
@@ -221,6 +243,7 @@ class TurnStore:
             turn.generated = False
             turn.frame_count = 0
             turn.expected_tx_bytes = 0
+            turn.first_pcm_at = turn.last_pcm_at = None
             turn.output_generation = 0
         self.touch(turn)
 
@@ -257,6 +280,7 @@ class TurnStore:
         self.advance(turn, revision)
         seg = Segment(seq, start, revision)
         turn.segments[seq] = seg
+        watch.emit(turn,revision,'upload',segment=seq)
         return turn, seg, False
 
     def append(self, turn, seg, pcm):
@@ -277,7 +301,9 @@ class TurnStore:
         if reason == 'segment_limit' and len(seg.pcm) != self.limits.segment_bytes:
             raise TurnError('invalid_split', 400)
         seg.samples, seg.digest, seg.reason, seg.complete = samples, digest, reason, True
+        watch.emit(turn,seg.revision,'asr_start',segment=seg.seq,pcm_ms=samples//16,reason=reason)
         async def recognize():
+            clock=time.monotonic()
             try:
                 result = await asr(seg.pcm)
                 if not turn.active: raise TurnError('retired')
@@ -285,6 +311,7 @@ class TurnStore:
                 if len(result) + sum(len(s.text) for s in turn.segments.values()) > self.limits.chars:
                     raise TurnError('text_capacity',413)
                 seg.text = result.strip()
+                watch.emit(turn,seg.revision,'asr',segment=seg.seq,text=seg.text,ms=round(1000*(time.monotonic()-clock)))
                 return seg.text
             except asyncio.CancelledError: raise
             except Exception as exc:
@@ -381,8 +408,17 @@ class TurnStore:
                 raise TurnError('incomplete_delivery')
             if (tx['session'],tx['turn'],tx['revision'],tx['generation'])!=(session,number,revision,turn.output_generation):raise TurnError('tx_owner')
             if turn.expected_tx_bytes<=0 or tx['accepted_bytes']!=turn.expected_tx_bytes:raise TurnError('tx_quantity')
-            self.history.remember(*turn.draft)
+            if turn.box_revision != revision:
+                self.history.remember(*turn.draft)
             turn.delivered = True
+            callback = getattr(self, "on_delivery", None)
+            if callback is not None:
+                try:
+                    callback(turn)
+                except Exception:
+                    # A background writer cannot invalidate the accepted playback receipt.
+                    import logging
+                    logging.getLogger(__name__).warning("delivery callback unavailable")
             self.retire(turn,'delivered')
         elif kind in ('interrupted','turn_cancel'):
             if turn.played:self.save_input(turn)
@@ -390,6 +426,7 @@ class TurnStore:
         else: raise TurnError('invalid_event',400)
         turn.event_seq, turn.last_event = max(event_seq,turn.event_seq),event
         turn.events[event_seq]=event
+        watch.emit(turn,revision,kind,frames=frames,generation=generation,prior=prior,bytes=turn.expected_tx_bytes if kind=='play_finished' else None)
         return 'accepted'
 
     async def close(self):

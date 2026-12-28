@@ -2,24 +2,21 @@
 
 T1~T3、T7、T9：mock/单元（无 Hermes 依赖）。
 T4~T6、T8：真实集成，需真实 Hermes API Server —— 默认 skip，
-验收时显式启用：设置 HERMES_E2E=1 + HERMES_API_KEY（或 .env）+ API Server 运行中。
+验收运行 scripts/voice_suite.py，使用独立 Hermes 目录、端口和令牌。
 """
 import io
 import json
 import math
-import os
 import struct
 import sys
 import wave
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 sys.path.insert(0, str(BASE_DIR))
-from app.main import app  # noqa: E402
 from app.llm import HermesLLM, LLMBase, LLMError  # noqa: E402
 from app.pipeline import StreamingPipeline, decode_frame  # noqa: E402
 from app.vad import VADGate  # noqa: E402
@@ -44,48 +41,6 @@ def make_speech_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-@pytest.fixture(scope="module")
-def client():
-    with TestClient(app) as c:
-        c.headers.update({"X-Device-Token": app.state.device_auth.token})
-        yield c
-
-
-def _read_api_key() -> str | None:
-    key = os.environ.get("HERMES_API_KEY")
-    if key:
-        return key
-    env_file = BASE_DIR / ".env"
-    if env_file.exists():
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("HERMES_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    return None
-
-
-def _hermes_ready() -> bool:
-    """真实 Hermes API Server 就绪（显式启用 + key + 服务可达）。"""
-    if not os.environ.get("HERMES_E2E"):
-        return False
-    key = _read_api_key()
-    if not key:
-        return False
-    import urllib.request
-
-    try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:8642/health",
-            headers={"Authorization": f"Bearer {key}"},
-        )
-        return urllib.request.urlopen(req, timeout=3).status == 200
-    except Exception:
-        return False
-
-
-NEEDS_HERMES = pytest.mark.skipif(not _hermes_ready(), reason="需 HERMES_E2E=1 + key + API Server 运行")
-
-
 # ---------- T1 · llm.py 请求命中 Hermes API Server，且无 DeepSeek 调用路径 ----------
 def test_t1_hermes_backend_target(monkeypatch):
     monkeypatch.setenv("HERMES_API_KEY", "test-key")
@@ -103,7 +58,9 @@ def test_t1_hermes_backend_target(monkeypatch):
 
 
 # ---------- T2 · Hermes 不可达 → 502 upstream_error（mock） ----------
-def test_t2_hermes_unreachable_returns_502(client, monkeypatch):
+def test_t2_hermes_unreachable_returns_502(offline_voice_client, monkeypatch):
+    client = offline_voice_client
+
     class UnreachableLLM(LLMBase):
         name = "hermes"
         stats = {"tool_seen": False, "first_chunk_ms": None, "first_content_ms": None}
@@ -142,7 +99,9 @@ def test_t2_hermes_unreachable_returns_502(client, monkeypatch):
 
 
 # ---------- T3 · 流式全链路（mock Hermes SSE）→ 帧可解析 + 分段计量字段 ----------
-def test_t3_stream_full_chain_mock_hermes(client, monkeypatch):
+def test_t3_stream_full_chain_mock_hermes(offline_voice_client, monkeypatch):
+    client = offline_voice_client
+
     class FakeHermes(LLMBase):
         name = "hermes"
         stats = {"tool_seen": False, "first_chunk_ms": 100, "first_content_ms": 100}
@@ -243,12 +202,8 @@ def test_t7_segmented_timing_with_tools():
 
 
 # ---------- T4 · 真实全链路（真 Hermes）→ 语音文本 → Hermes 回答 → 逐帧 TTS ----------
-@NEEDS_HERMES
-def test_t4_real_hermes_full_chain(client):
-    resp = client.post(
-        "/api/v1/voice/chat/stream",
-        files={"audio": ("speech.wav", make_speech_wav(2.0), "audio/wav")},
-    )
+def test_t4_real_hermes_full_chain(voice_turn):
+    resp = voice_turn.ask("请查一下，一周有几天，只回答天数。")
     assert resp.status_code == 200  # 非 200 必 fail（沿用 v0.2 纪律）
     timing = json.loads(resp.headers["x-timing"])
     assert timing["llm_backend"] == "hermes"
@@ -263,50 +218,47 @@ def test_t4_real_hermes_full_chain(client):
 
 
 # ---------- T5 · 共用记忆：预写 memory → 语音查询命中（核心验收） ----------
-@NEEDS_HERMES
-def test_t5_shared_memory_with_weixin(client):
-    """两轮独立 session：先告知偏好，再查询——命中即证明 persistent memory 承载。
+def test_t5_shared_memory_with_weixin(voice_turn):
+    """Write through Hermes, verify persistent storage, then ask with empty history."""
+    def stored():
+        return "".join(p.read_text(encoding="utf8")
+                       for p in (voice_turn.home / "memories").glob("*.md"))
 
-    注意：依赖 Hermes 自动存 memory 行为；失败时优先人工按 README 步骤验证。
-    """
-    # 轮 1：写入偏好
-    r1 = client.post(
-        "/api/v1/voice/chat/stream",
-        files={"audio": ("s1.wav", make_speech_wav(2.0), "audio/wav")},
-    )
+    assert "向日葵" not in stored()
+    r1 = voice_turn.ask("请使用记忆工具，永久记住我最喜欢的花是向日葵。")
     assert r1.status_code == 200
-    # 轮 2：查询（真实语音样本在自测报告中覆盖；此处以真实集成门存在性为主）
-    r2 = client.post(
-        "/api/v1/voice/chat/stream",
-        files={"audio": ("s2.wav", make_speech_wav(2.0), "audio/wav")},
-    )
+    assert json.loads(r1.headers["x-timing"])["llm_backend"] == "hermes"
+    assert "向日葵" in stored()
+    voice_turn.clear()
+    assert not voice_turn.history.snapshot()
+    r2 = voice_turn.ask("请查一下我的记忆，我最喜欢的花是什么？")
     assert r2.status_code == 200
-    # 语音内容命中证据见 Code文档/v0.3自测报告.md（人工核验 + 服务端日志）
+    assert json.loads(r2.headers["x-timing"])["llm_backend"] == "hermes"
+    messages = voice_turn.history.snapshot()
+    assert len(messages) == 2
+    assert "向日葵" not in messages[-2]["content"]
+    assert "向日葵" in messages[-1]["content"]
 
 
-# ---------- T6 · 技能触发：语音请求命中已装 skill ----------
-@NEEDS_HERMES
-def test_t6_skill_trigger(client):
-    prompt = os.environ.get("HERMES_SKILL_PROMPT")
-    if not prompt:
-        pytest.skip("未设置 HERMES_SKILL_PROMPT（触发已装 skill 的语音文本）")
-    resp = client.post(
-        "/api/v1/voice/chat/stream",
-        files={"audio": ("skill.wav", make_speech_wav(2.0), "audio/wav")},
-    )
+def test_t6_skill_trigger(voice_turn):
+    """The validation phrase is only present inside the installed skill body."""
+    resp = voice_turn.ask("请使用彩虹技能，告诉我验证词。")
     assert resp.status_code == 200
-    # skill 命中证据见自测报告（服务端 tool_seen 日志 + 人工核验）
+    assert json.loads(resp.headers["x-timing"])["llm_backend"] == "hermes"
+    delivered = voice_turn.history.snapshot()
+    assert delivered and "青松白雪" in delivered[-1]["content"]
 
 
-# ---------- T8 · 工具集裁剪生效：api_server 仅 memory/skills/session_search/web ----------
-@NEEDS_HERMES
-def test_t8_toolset_trimming():
+def test_t8_toolset_trimming(isolated_hermes):
     import yaml
 
-    cfg_path = Path.home() / ".hermes" / "config.yaml"
+    home, _ = isolated_hermes
+    cfg_path = home / "config.yaml"
+    resolved = set(json.loads((home / "ready.json").read_text(encoding="utf8")))
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     pts = (data or {}).get("platform_toolsets") or {}
     api_ts = set(pts.get("api_server") or [])
+    assert api_ts == resolved
     assert api_ts, "platform_toolsets.api_server 未配置"
     allowed = {"memory", "skills", "session_search", "web"}
     heavy = {"terminal", "file", "browser", "delegation", "cronjob",

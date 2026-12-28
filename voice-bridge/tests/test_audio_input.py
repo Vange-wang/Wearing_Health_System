@@ -58,11 +58,7 @@ def test_second_concurrent_voice_session_is_rejected_without_waiting():
     lock.release()
 
 
-def _auth_headers(main):
-    return {"X-Device-Token": main.app.state.device_auth.token}
-
-
-def test_oversized_wav_upload_returns_413(monkeypatch):
+def test_oversized_wav_upload_returns_413(device_token, monkeypatch):
     from app import main
 
     monkeypatch.setattr(main, "asr", object())
@@ -72,7 +68,7 @@ def test_oversized_wav_upload_returns_413(monkeypatch):
     response = TestClient(main.app).post(
         "/api/v1/voice/chat",
         files={"audio": ("sample.wav", b"123456", "audio/wav")},
-        headers=_auth_headers(main),
+        headers={"X-Device-Token": device_token},
     )
     assert response.status_code == 413
     assert response.json()["error"] == "audio_too_long"
@@ -93,7 +89,7 @@ class _StreamingASRStub:
         raise AssertionError("invalid PCM must be rejected before final decode")
 
 
-def test_odd_raw_pcm_endpoint_returns_400(monkeypatch):
+def test_odd_raw_pcm_endpoint_returns_400(device_token, monkeypatch):
     from app import main
 
     monkeypatch.setattr(main, "streaming_asr", _StreamingASRStub())
@@ -102,14 +98,14 @@ def test_odd_raw_pcm_endpoint_returns_400(monkeypatch):
     response = TestClient(main.app).post(
         "/api/v1/voice/stream",
         content=b"\x00\x01\x02",
-        headers=_auth_headers(main),
+        headers={"X-Device-Token": device_token},
     )
     assert response.status_code == 400
     assert response.json()["error"] == "bad_audio_format"
     assert not main.voice_session_lock.locked()
 
 
-def test_busy_voice_endpoint_returns_409(monkeypatch):
+def test_busy_voice_endpoint_returns_409(device_token, monkeypatch):
     from app import main
 
     monkeypatch.setattr(main, "streaming_asr", _StreamingASRStub())
@@ -119,7 +115,7 @@ def test_busy_voice_endpoint_returns_409(monkeypatch):
         response = TestClient(main.app).post(
             "/api/v1/voice/stream",
             content=b"\x00\x00",
-            headers=_auth_headers(main),
+            headers={"X-Device-Token": device_token},
         )
         assert response.status_code == 409
         assert response.json()["error"] == "device_busy"
@@ -127,7 +123,7 @@ def test_busy_voice_endpoint_returns_409(monkeypatch):
         main.voice_session_lock.release()
 
 
-def test_stalled_raw_stream_returns_408_and_releases_session(monkeypatch):
+def test_stalled_raw_stream_returns_408_and_releases_session(device_token, monkeypatch):
     from app import main
 
     async def stalled(*args, **kwargs):
@@ -140,7 +136,7 @@ def test_stalled_raw_stream_returns_408_and_releases_session(monkeypatch):
     response = TestClient(main.app).post(
         "/api/v1/voice/stream",
         content=b"\x00\x00",
-        headers=_auth_headers(main),
+        headers={"X-Device-Token": device_token},
     )
     assert response.status_code == 408
     assert response.json()["error"] == "audio_timeout"

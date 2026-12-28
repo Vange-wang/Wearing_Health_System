@@ -1,0 +1,520 @@
+--- /dev/null
++++ b/espressif__esp-box-3/audio_tx_observer.c
+@@ -0,0 +1,157 @@
++/* ESP32-S3, IDF 5.2.7 only. EOF proof, not acoustic completion. */
++#include "bsp/audio_tx_observer.h"
++#ifndef TX_HOST_TEST
++#include "esp_timer.h"
++#include "esp_attr.h"
++#include "esp_idf_version.h"
++#include "freertos/FreeRTOS.h"
++#if !CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(5,2,7)
++#error "Review evt.data descriptor identity and GDMA ordering for this target"
++#endif
++static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
++#define LOCK() portENTER_CRITICAL(&mux)
++#define UNLOCK() portEXIT_CRITICAL(&mux)
++#else
++#define IRAM_ATTR
++#define DRAM_ATTR
++#define LOCK()
++#define UNLOCK()
++#endif
++#define DESC 6U
++#define ALL_SENT 63U
++static DRAM_ATTR struct {
++    uintptr_t order[DESC];
++    uint32_t count, next, last_us, mask, owner;
++    uint64_t seq, complete;
++    tx_dma_fence_t current;
++    bool active, failed, fenced, writing;
++} tx;
++
++/* IDF passes &finish_desc->buf. Use the address as identity only. The
++ * writable-buffer queue can overwrite idle slots AFTER delivering this
++ * independent callback. No queue, allocation, sample read or log here. */
++static void IRAM_ATTR tx_sent(uintptr_t id, size_t bytes, uint32_t now)
++{
++    if (tx.seq == INT64_MAX) { tx.failed=true; tx.count=0; return; }
++    tx.seq++;
++    bool invalid = !id || bytes != 960;
++    if (tx.count && (uint32_t)(now-tx.last_us) > 30000U) invalid=true;
++    tx.last_us=now;
++    if (tx.count < DESC) {
++        for (unsigned i=0; i<tx.count; i++) if(tx.order[i]==id) invalid=true;
++        if (!invalid) {
++            tx.order[tx.count++]=id;
++            tx.next=0;
++            return;
++        }
++    } else if (tx.order[tx.next]!=id) invalid=true;
++    if (invalid) {
++        tx.failed=true;
++        tx.count=0;
++        return;
++    }
++    if (tx.active && !tx.failed && tx.fenced && !tx.complete) {
++        tx.mask |= 1U<<tx.next;
++        if (tx.mask==ALL_SENT && tx.seq-tx.current.sequence==DESC)
++            tx.complete=tx.seq;
++    }
++    if (++tx.next == DESC) tx.next=0;
++}
++
++#ifndef TX_HOST_TEST
++static bool IRAM_ATTR sent_callback(i2s_chan_handle_t channel, i2s_event_data_t *e, void *context)
++{
++    portENTER_CRITICAL_ISR(&mux);
++    tx_sent(e && channel==context ? (uintptr_t)e->data : 0, e ? e->size : 0,
++            (uint32_t)esp_timer_get_time());
++    portEXIT_CRITICAL_ISR(&mux);
++    return false;
++}
++esp_err_t bsp_audio_tx_attach(i2s_chan_handle_t channel)
++{
++    i2s_event_callbacks_t callbacks = {.on_sent=sent_callback};
++    return i2s_channel_register_event_callback(channel,&callbacks,channel);
++}
++#endif
++
++void bsp_audio_tx_begin(uint32_t generation)
++{
++    LOCK();
++    bool exhausted=tx.current.output_epoch==UINT32_MAX;
++    if(!exhausted) tx.current.output_epoch++;
++    tx.active=generation!=0 && !exhausted;
++    tx.failed=!tx.active || tx.writing || tx.count!=DESC || tx.seq>=INT64_MAX-DESC;
++    tx.current.generation=generation;
++    tx.current.accepted=tx.current.writes=tx.current.sequence=0;
++    tx.complete=0;
++    tx.mask=0;
++    tx.fenced=false;
++    UNLOCK();
++}
++
++bool bsp_audio_tx_write_begin(uint32_t generation)
++{
++    LOCK();
++    if (!tx.active || generation!=tx.current.generation || tx.fenced || tx.writing)
++        tx.failed=true;
++    if (!tx.writing) {
++        tx.writing=true;
++        tx.owner=generation;
++    }
++    bool valid=!tx.failed;
++    UNLOCK();
++    return valid;
++}
++
++void bsp_audio_tx_write_end(uint32_t generation, size_t len, bool success)
++{
++    LOCK();
++    if (!tx.active || !tx.writing || tx.owner!=generation ||
++        tx.current.generation!=generation || tx.fenced || !success ||
++        !len || len%4 || len>INT64_MAX-tx.current.accepted)
++        tx.failed=true;
++    if (tx.writing && tx.owner==generation) tx.writing=false;
++    if (!tx.failed) {
++        tx.current.accepted+=len;
++        tx.current.writes++;
++    }
++    UNLOCK();
++}
++
++void bsp_audio_tx_cancel(uint32_t generation)
++{
++    LOCK();
++    if (generation==tx.current.generation) {
++        tx.active=false;
++        tx.failed=true;
++    }
++    UNLOCK();
++}
++
++bool bsp_audio_tx_fence(uint32_t generation, tx_dma_fence_t *out)
++{
++    LOCK();
++    bool ok=out && tx.active && !tx.failed && !tx.writing && !tx.fenced &&
++            generation==tx.current.generation && tx.current.accepted &&
++            tx.count==DESC && tx.seq<=INT64_MAX-DESC;
++    if (ok) {
++        tx.fenced=true;
++        tx.current.sequence=tx.seq;
++        *out=tx.current;
++    }
++    UNLOCK();
++    return ok;
++}
++
++bool bsp_audio_tx_receipt(const tx_dma_fence_t *f, uint64_t *completed)
++{
++    LOCK();
++    bool ok=f && completed && tx.active && !tx.failed && !tx.writing &&
++            tx.fenced && tx.complete && tx.mask==ALL_SENT &&
++            f->generation==tx.current.generation && f->output_epoch==tx.current.output_epoch &&
++            f->accepted==tx.current.accepted && f->writes==tx.current.writes &&
++            f->sequence==tx.current.sequence;
++    if (completed) *completed=ok ? tx.complete : 0;
++    UNLOCK();
++    return ok;
++}
+--- a/espressif__esp-box-3/CMakeLists.txt
++++ b/espressif__esp-box-3/CMakeLists.txt
+@@ -6,9 +6,9 @@
+ endif()
+ 
+ idf_component_register(
+-    SRCS "esp-box-3.c" ${SRC_VER}
++    SRCS "esp-box-3.c" "audio_tx_observer.c" ${SRC_VER}
+     INCLUDE_DIRS "include"
+     PRIV_INCLUDE_DIRS "priv_include"
+     REQUIRES driver spiffs espressif__button espressif__esp_codec_dev espressif__esp_lcd_ili9341 espressif__esp_lcd_touch_gt911 espressif__esp_lcd_touch_tt21100 espressif__esp_lvgl_port espressif__icm42670
+-    PRIV_REQUIRES fatfs esp_lcd
++    PRIV_REQUIRES esp_timer fatfs esp_lcd
+ )
+--- a/espressif__esp-box-3/esp-box-3.c
++++ b/espressif__esp-box-3/esp-box-3.c
+@@ -272,6 +272,7 @@
+     BSP_NULL_CHECK(i2c_ctrl_if, NULL);
+ 
+     es7210_codec_cfg_t es7210_cfg = {
++        .mic_selected = ES7120_SEL_MIC1 | ES7120_SEL_MIC2 | ES7120_SEL_MIC3 | ES7120_SEL_MIC4,
+         .ctrl_if = i2c_ctrl_if,
+     };
+     const audio_codec_if_t *es7210_dev = es7210_codec_new(&es7210_cfg);
+@@ -527,6 +528,7 @@
+         return ESP_ERR_NOT_FOUND;
+     }
+ 
++    tp_io_config.scl_speed_hz = 0; /* Legacy I2C on IDF 5.2.7 */
+     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c((esp_lcd_i2c_bus_handle_t)BSP_I2C_NUM, &tp_io_config, &tp_io_handle), TAG, "");
+     if (ESP_LCD_TOUCH_IO_I2C_TT21100_ADDRESS == tp_io_config.dev_addr) {
+         ESP_RETURN_ON_ERROR(esp_lcd_touch_new_i2c_tt21100(tp_io_handle, &tp_cfg, ret_touch), TAG, "New tt21100 failed");
+--- a/espressif__esp-box-3/esp-box-3_idf5.c
++++ b/espressif__esp-box-3/esp-box-3_idf5.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "esp_err.h"
++#include "bsp/audio_tx_observer.h"
+ #include "bsp/esp-box-3.h"
+ #include "bsp_err_check.h"
+ #include "esp_codec_dev_defaults.h"
+@@ -49,6 +50,8 @@
+ 
+     /* Setup I2S peripheral */
+     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
++    chan_cfg.dma_desc_num = 6;
++    chan_cfg.dma_frame_num = 240;
+     chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
+     BSP_ERROR_CHECK_RETURN_ERR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan));
+ 
+@@ -61,6 +64,7 @@
+ 
+     if (i2s_tx_chan != NULL) {
+         ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_tx_chan, p_i2s_cfg), err, TAG, "I2S channel initialization failed");
++        ESP_GOTO_ON_ERROR(bsp_audio_tx_attach(i2s_tx_chan), err, TAG, "TX observer");
+         ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_tx_chan), err, TAG, "I2S enabling failed");
+     }
+     if (i2s_rx_chan != NULL) {
+--- /dev/null
++++ b/espressif__esp-box-3/include/bsp/audio_tx_observer.h
+@@ -0,0 +1,18 @@
++#pragma once
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdint.h>
++typedef struct {
++    uint32_t generation, output_epoch;
++    uint64_t accepted, writes, sequence;
++} tx_dma_fence_t;
++void bsp_audio_tx_begin(uint32_t generation);
++bool bsp_audio_tx_write_begin(uint32_t generation);
++void bsp_audio_tx_write_end(uint32_t generation, size_t len, bool success);
++void bsp_audio_tx_cancel(uint32_t generation);
++bool bsp_audio_tx_fence(uint32_t generation, tx_dma_fence_t *out);
++bool bsp_audio_tx_receipt(const tx_dma_fence_t *fence, uint64_t *completed);
++#ifndef TX_HOST_TEST
++#include "driver/i2s_std.h"
++esp_err_t bsp_audio_tx_attach(i2s_chan_handle_t channel);
++#endif
+--- a/espressif__esp_codec_dev/device/es7210/es7210.c
++++ b/espressif__esp_codec_dev/device/es7210/es7210.c
+@@ -124,7 +124,8 @@
+ static int es7210_update_reg_bit(audio_codec_es7210_t *codec, uint8_t reg_addr, uint8_t update_bits, uint8_t data)
+ {
+     int regv = 0;
+-    es7210_read_reg(codec, reg_addr, &regv);
++    int read_rc = es7210_read_reg(codec, reg_addr, &regv);
++    if (read_rc != ESP_CODEC_DEV_OK) return read_rc;
+     regv = (regv & (~update_bits)) | (update_bits & data);
+     return es7210_write_reg(codec, reg_addr, regv);
+ }
+@@ -360,7 +361,15 @@
+     if ((codec->mic_select & ES7210_INPUT_MIC4) & (channel_mask & ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3))) {
+         ret |= es7210_update_reg_bit(codec, ES7210_MIC4_GAIN_REG46, 0x0f, gain);
+     }
+-    return ret == 0 ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_WRITE_FAIL;
++    if (ret != 0) return ESP_CODEC_DEV_WRITE_FAIL;
++    /* Restore BOX3 initialization readback. Only selected physical inputs. */
++    for (unsigned i = 0; i < 4; ++i) {
++        if (!(codec->mic_select & channel_mask & ESP_CODEC_DEV_MAKE_CHANNEL_MASK(i))) continue;
++        int value = 0;
++        if (es7210_read_reg(codec, ES7210_MIC1_GAIN_REG43 + i, &value) != 0 ||
++            (value & 0x0f) != (int)gain) return ESP_CODEC_DEV_WRITE_FAIL;
++    }
++    return ESP_CODEC_DEV_OK;
+ }
+ 
+ static int _es7210_set_mute(audio_codec_es7210_t *codec, bool mute)
+--- a/espressif__esp_codec_dev/device/es8311/es8311.c
++++ b/espressif__esp_codec_dev/device/es8311/es8311.c
+@@ -335,13 +335,8 @@
+     }
+     int regv;
+     int ret = es8311_read_reg(codec, ES8311_DAC_REG31, &regv);
+-    regv &= 0x9f;
+-    if (mute) {
+-        es8311_write_reg(codec, ES8311_DAC_REG31, regv | 0x60);
+-    } else {
+-        es8311_write_reg(codec, ES8311_DAC_REG31, regv);
+-    }
+-    return ret;
++    if (ret != 0) return ret;
++    return es8311_write_reg(codec, ES8311_DAC_REG31, (regv & 0x9f) | (mute ? 0x60 : 0));
+ }
+ 
+ static int es8311_set_vol(const audio_codec_if_t *h, float db_value)
+--- a/espressif__esp_codec_dev/esp_codec_dev.c
++++ b/espressif__esp_codec_dev/esp_codec_dev.c
+@@ -112,17 +112,23 @@
+     return 0.0;
+ }
+ 
+-static void _update_codec_setting(codec_dev_t *dev)
++static int _update_codec_setting(codec_dev_t *dev)
+ {
+     esp_codec_dev_handle_t h = (esp_codec_dev_handle_t) dev;
++    int rc;
+     if (dev->output_opened) {
+-        esp_codec_dev_set_out_vol(h, dev->volume);
+-        esp_codec_dev_set_out_mute(h, dev->muted);
++        rc = esp_codec_dev_set_out_vol(h, dev->volume);
++        if (rc) return rc;
++        rc = esp_codec_dev_set_out_mute(h, dev->muted);
++        if (rc) return rc;
+     }
+     if (dev->input_opened) {
+-        esp_codec_dev_set_in_gain(h, dev->mic_gain);
+-        esp_codec_dev_set_in_mute(h, dev->mic_muted);
+-    }
++        rc = esp_codec_dev_set_in_gain(h, dev->mic_gain);
++        if (rc) return rc;
++        rc = esp_codec_dev_set_in_mute(h, dev->mic_muted);
++        if (rc) return rc;
++    }
++    return ESP_CODEC_DEV_OK;
+ }
+ 
+ esp_codec_dev_handle_t esp_codec_dev_new(esp_codec_dev_cfg_t *cfg)
+@@ -176,10 +182,10 @@
+     const audio_codec_if_t *codec = dev->codec_if;
+     const audio_codec_data_if_t *data_if = dev->data_if;
+     if (data_if->set_fmt) {
+-        data_if->set_fmt(data_if, dev->dev_caps, fs);
++        if (data_if->set_fmt(data_if, dev->dev_caps, fs) != ESP_CODEC_DEV_OK) return ESP_CODEC_DEV_DRV_ERR;
+     }
+     if (data_if->enable) {
+-        data_if->enable(data_if, dev->dev_caps, true);
++        if (data_if->enable(data_if, dev->dev_caps, true) != ESP_CODEC_DEV_OK) return ESP_CODEC_DEV_DRV_ERR;
+     }
+     if (codec) {
+         // TODO not set codec fs
+@@ -207,7 +213,11 @@
+         }
+     }
+     // update settings to avoid lost after re-enable
+-    _update_codec_setting(dev);
++    int settings_rc = _update_codec_setting(dev);
++    if (settings_rc != ESP_CODEC_DEV_OK) {
++        dev->input_opened = dev->output_opened = false;
++        return settings_rc;
++    }
+     ESP_LOGI(TAG, "Open codec device OK");
+     return ESP_CODEC_DEV_OK;
+ }
+@@ -288,8 +298,7 @@
+         return ESP_CODEC_DEV_OK;
+     }
+     if (codec && codec->set_vol) {
+-        codec->set_vol(codec, db_value);
+-        return ESP_CODEC_DEV_OK;
++        return codec->set_vol(codec, db_value);
+     }
+     return ESP_CODEC_DEV_NOT_SUPPORT;
+ }
+@@ -344,8 +353,7 @@
+     const audio_codec_if_t *codec = dev->codec_if;
+     dev->muted = mute;
+     if (codec && codec->mute) {
+-        codec->mute(codec, mute);
+-        return ESP_CODEC_DEV_OK;
++        return codec->mute(codec, mute);
+     }
+     // When codec not support mute set volume instead
+     if (dev->sw_vol) {
+@@ -381,7 +389,8 @@
+     }
+     const audio_codec_if_t *codec = dev->codec_if;
+     if (codec && codec->set_mic_gain) {
+-        codec->set_mic_gain(codec, (int) db);
++        ret = codec->set_mic_gain(codec, (int) db);
++        if (ret != ESP_CODEC_DEV_OK) return ret;
+         dev->mic_gain = db;
+         return ESP_CODEC_DEV_OK;
+     }
+@@ -400,8 +409,7 @@
+     }
+     const audio_codec_if_t *codec = dev->codec_if;
+     if (codec && codec->set_mic_channel_gain) {
+-        codec->set_mic_channel_gain(codec, channel_mask, (int) db);
+-        return ESP_CODEC_DEV_OK;
++        return codec->set_mic_channel_gain(codec, channel_mask, (int) db);
+     }
+     return ESP_CODEC_DEV_NOT_SUPPORT;
+ }
+@@ -432,7 +440,8 @@
+     }
+     const audio_codec_if_t *codec = dev->codec_if;
+     if (codec && codec->mute_mic) {
+-        codec->mute_mic(codec, mute);
++        ret = codec->mute_mic(codec, mute);
++        if (ret != ESP_CODEC_DEV_OK) return ret;
+         dev->mic_muted = mute;
+         return ESP_CODEC_DEV_OK;
+     }
+--- a/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c
++++ b/espressif__esp_codec_dev/platform/audio_codec_data_i2s.c
+@@ -137,7 +137,6 @@
+             }
+             ret = i2s_channel_reconfig_std_slot(channel, &slot_cfg);
+             if (ret != ESP_OK) {
+-                *(int *) 0 = 0;
+                 return ESP_CODEC_DEV_DRV_ERR;
+             }
+             ret = i2s_channel_reconfig_std_clock(channel, &clk_cfg);
+@@ -482,16 +481,12 @@
+     if (rx_chan == NULL) {
+         return ESP_CODEC_DEV_DRV_ERR;
+     }
+-    if (i2s_data->in_reconfig) {
+-        memset(data, 0, size);
+-        esp_codec_dev_sleep(10);
+-        return ESP_CODEC_DEV_OK;
+-    }
++    if (i2s_data->in_reconfig || size <= 0) return ESP_CODEC_DEV_DRV_ERR;
+     int ret = i2s_channel_read(rx_chan, data, size, &bytes_read, 1000);
+ #else
+     int ret = i2s_read(i2s_data->port, data, size, &bytes_read, portMAX_DELAY);
+ #endif
+-    return ret == 0 ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_DRV_ERR;
++    return ret == 0 && bytes_read == (size_t)size ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_DRV_ERR;
+ }
+ 
+ static int _i2s_data_write(const audio_codec_data_if_t *h, uint8_t *data, int size)
+@@ -509,15 +504,12 @@
+     if (tx_chan == NULL) {
+         return ESP_CODEC_DEV_DRV_ERR;
+     }
+-    if (i2s_data->out_reconfig) {
+-        esp_codec_dev_sleep(10);
+-        return ESP_CODEC_DEV_OK;
+-    }
++    if (i2s_data->out_reconfig || size <= 0) return ESP_CODEC_DEV_DRV_ERR;
+     int ret = i2s_channel_write(tx_chan, data, size, &bytes_written, 1000);
+ #else
+     int ret = i2s_write(i2s_data->port, data, size, &bytes_written, portMAX_DELAY);
+ #endif
+-    return ret == 0 ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_DRV_ERR;
++    return ret == 0 && bytes_written == (size_t)size ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_DRV_ERR;
+ }
+ 
+ static int _i2s_data_close(const audio_codec_data_if_t *h)
+--- a/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c
++++ b/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c
+@@ -18,6 +18,14 @@
+ #include "esp_lcd_panel_ops.h"
+ #include "esp_lvgl_port.h"
+ #include "esp_lvgl_port_priv.h"
++
++static uint32_t spi_submit, spi_done, spi_errors;
++void display_diag_port(uint32_t *s, uint32_t *d, uint32_t *e)
++{
++    *s = __atomic_load_n(&spi_submit, __ATOMIC_RELAXED);
++    *d = __atomic_load_n(&spi_done, __ATOMIC_RELAXED);
++    *e = __atomic_load_n(&spi_errors, __ATOMIC_RELAXED);
++}
+ 
+ #define LVGL_PORT_PPA   (CONFIG_LVGL_PORT_ENABLE_PPA)
+ 
+@@ -510,6 +518,7 @@
+ {
+     lv_display_t *disp_drv = (lv_display_t *)user_ctx;
+     assert(disp_drv != NULL);
++    __atomic_fetch_add(&spi_done, 1, __ATOMIC_RELAXED);
+     lv_disp_flush_ready(disp_drv);
+     return false;
+ }
+@@ -755,7 +764,9 @@
+             xSemaphoreTake(disp_ctx->trans_sem, portMAX_DELAY);
+         }
+     } else {
+-        esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
++        __atomic_fetch_add(&spi_submit, 1, __ATOMIC_RELAXED);
++        if (esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map) != ESP_OK)
++            __atomic_fetch_add(&spi_errors, 1, __ATOMIC_RELAXED);
+     }
+ 
+     if (disp_ctx->disp_type == LVGL_PORT_DISP_TYPE_RGB || (disp_ctx->disp_type == LVGL_PORT_DISP_TYPE_DSI
+--- a/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c
++++ b/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c
+@@ -82,7 +82,23 @@
+  * @param header    image information is set in header parameter
+  * @return          LV_RESULT_OK: no error; LV_RESULT_INVALID: can't get the info
+  */
++static uint32_t info_enter, info_leave, open_enter, open_leave;
++void display_diag_png(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
++{
++    *a = __atomic_load_n(&info_enter, __ATOMIC_RELAXED);
++    *b = __atomic_load_n(&info_leave, __ATOMIC_RELAXED);
++    *c = __atomic_load_n(&open_enter, __ATOMIC_RELAXED);
++    *d = __atomic_load_n(&open_leave, __ATOMIC_RELAXED);
++}
++static lv_result_t real_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header);
+ static lv_result_t decoder_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header)
++{
++    __atomic_fetch_add(&info_enter, 1, __ATOMIC_RELAXED);
++    lv_result_t result = real_info(decoder, dsc, header);
++    __atomic_fetch_add(&info_leave, 1, __ATOMIC_RELAXED);
++    return result;
++}
++static lv_result_t real_info(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc, lv_image_header_t * header)
+ {
+     LV_UNUSED(decoder); /*Unused*/
+ 
+@@ -136,7 +152,15 @@
+  * @param dsc       decoded image descriptor
+  * @return          LV_RESULT_OK: no error; LV_RESULT_INVALID: can't open the image
+  */
++static lv_result_t real_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc);
+ static lv_result_t decoder_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc)
++{
++    __atomic_fetch_add(&open_enter, 1, __ATOMIC_RELAXED);
++    lv_result_t result = real_open(decoder, dsc);
++    __atomic_fetch_add(&open_leave, 1, __ATOMIC_RELAXED);
++    return result;
++}
++static lv_result_t real_open(lv_image_decoder_t * decoder, lv_image_decoder_dsc_t * dsc)
+ {
+     LV_UNUSED(decoder);
+     LV_PROFILER_DECODER_BEGIN_TAG("lv_lodepng_decoder_open");

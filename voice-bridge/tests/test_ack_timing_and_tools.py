@@ -91,12 +91,11 @@ def test_restored_tools_keep_pinned_deepseek_and_shared_history(monkeypatch):
 
 
 @pytest.mark.parametrize("with_comfort", [False, True])
-def test_http_header_and_completion_log_distinguish_answer(monkeypatch, caplog, with_comfort):
+def test_http_header_and_completion_log_distinguish_answer(device_token, monkeypatch, caplog, with_comfort):
     import json
     import logging
     from fastapi.testclient import TestClient
     from app import main
-    from app.device_auth import install_device_auth
     class ASR:
         def create_stream(self): return object()
         def accept(self,*a): pass
@@ -106,11 +105,9 @@ def test_http_header_and_completion_log_distinguish_answer(monkeypatch, caplog, 
         acknowledgements={"query":[("正在查询。",wrap_pcm_as_wav(bytes(320),16000))]} if with_comfort else {})
     monkeypatch.setattr(main,"streaming_asr",ASR())
     monkeypatch.setattr(main,"pipeline",pipe)
-    monkeypatch.setattr(main.app.state,"device_auth",main.app.state.device_auth)
-    install_device_auth(main.app,token="fixture-only",mode="required")
     caplog.set_level(logging.INFO,logger="voice-bridge")
     response=TestClient(main.app).post('/api/v1/voice/stream',content=bytes(320),
-        headers={"X-Device-Token":"fixture-only","X-Voice-Captions":"after-audio-v1"})
+        headers={"X-Device-Token":device_token,"X-Voice-Captions":"after-audio-v1"})
     assert response.status_code==200
     header=json.loads(response.headers['x-timing'])
     assert header['audio_origin']=='pcm_complete' and header['answer_open_ms_is_legacy'] is True
@@ -121,3 +118,20 @@ def test_http_header_and_completion_log_distinguish_answer(monkeypatch, caplog, 
     assert completed['answer_first_ms'] is not None
     if with_comfort:
         assert completed['answer_first_ms']>=completed['comfort_first_ms']
+
+
+def test_required_token_restores_original_state(request):
+    from app import main
+
+    state = main.app.state
+    original = state.device_auth
+
+    def verify_restore():
+        assert state.device_auth is original
+
+    # Finalizers run in reverse order. Check after the token fixture's teardown.
+    request.addfinalizer(verify_restore)
+    token = request.getfixturevalue("device_token")
+    assert state.device_auth is not original
+    assert state.device_auth.mode == "required"
+    assert state.device_auth.token == token

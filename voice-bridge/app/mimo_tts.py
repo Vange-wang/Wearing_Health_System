@@ -1,6 +1,6 @@
 """MiMo preset streaming TTS, isolated new-file credential source, no fallback."""
 import asyncio
-import audioop
+import numpy as np
 import base64
 import io
 import json
@@ -70,6 +70,25 @@ async def sse_data(chunks):
     if buffer or fields: raise ValueError("SSE_TRUNCATED")
 
 
+def pcm24_to_16(raw, tail=b""):
+    """PCM16LE mono at 24 kHz -> 16 kHz, with linear interpolation.
+
+    For every triple (a,b,c) emit a immediately, then floor((b+c)/2).
+    An incomplete triple keeps its phase. Its first sample was already sent.
+    """
+    data = tail + raw
+    samples = np.frombuffer(data, dtype="<i2")
+    groups, rest = divmod(samples.size, 3)
+    skip = int(bool(tail))
+    output = np.empty(2 * groups + bool(rest) - skip, dtype="<i2")
+    output[skip::2] = samples[3 * skip::3]
+    # Widen before addition so full-scale signed samples cannot overflow.
+    if groups:
+        sums = np.add(samples[1:3*groups:3], samples[2::3], dtype=np.int32)
+        output[1-skip::2] = sums >> 1
+    return output.tobytes(), data[-2 * rest:] if rest else b""
+
+
 class MiMoTTS(TTSBase):
     name = "mimo"
 
@@ -83,7 +102,7 @@ class MiMoTTS(TTSBase):
     async def stream_synthesize(self, text, min_segment_samples=800, later_min_segment_samples=4800):
         if min_segment_samples < 1 or later_min_segment_samples < 1:
             raise TTSError("Invalid MiMo segment threshold")
-        carry = b""; state = None; pending = bytearray(); emitted = False; done = False; samples = 0
+        carry = b""; state = b""; pending = bytearray(); emitted = False; done = False; samples = 0
         timeout = aiohttp.ClientTimeout(total=self.timeout, connect=3, sock_read=8)
         try:
             connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=_SSL)
@@ -106,7 +125,7 @@ class MiMoTTS(TTSBase):
                                 raw = carry + base64.b64decode(audio, validate=True)
                                 length = len(raw)//2*2; carry, raw = raw[length:], raw[:length]
                                 if not raw: continue
-                                pcm, state = audioop.ratecv(raw,2,1,24000,16000,state)
+                                pcm, state = pcm24_to_16(raw, state)
                                 samples += len(pcm)//2; pending.extend(pcm)
                                 threshold = later_min_segment_samples if emitted else min_segment_samples
                                 if len(pending)//2 >= threshold:

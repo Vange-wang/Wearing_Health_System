@@ -173,6 +173,11 @@ class DisplayCleaner:
         return display
 
 
+# Only a leading list marker, optionally introduced by a short title.
+# An ordinary number at the end of a sentence and decimals stay untouched.
+_LIST_PREFIX = re.compile(r"^(\s*(?:[^\r\n:：]{1,20}[:：]\s*)?)(\d{1,3})\.(?!\d)\s*")
+
+
 class CaptionSentenceBuffer:
     """Lazy events: first TTS text/trigger matches legacy, later text uses sentences.
 
@@ -198,6 +203,12 @@ class CaptionSentenceBuffer:
         text = clean_markdown(raw) if tts is None else tts
         if not _SPEAKABLE.search(text):
             text = ''
+        elif '.' in text:
+            prefix = _LIST_PREFIX.match(text)
+            if prefix and prefix.end() < len(text):
+                text = prefix[1].rstrip() + prefix[2] + '、' + text[prefix.end():]
+        if text.endswith(('：', ':')) and len(text) <= 21:
+            text = text[:-1] + '。'
         return SpeechPiece(text, raw, reason, start, self.start)
 
     def _abbreviation(self):
@@ -211,7 +222,7 @@ class CaptionSentenceBuffer:
             last = self.raw[-1]
             decimal = last == '.' and len(self.raw) > 1 and self.raw[-2].isdigit() and ch.isdigit()
             protected = last == '.' and self._abbreviation()
-            if decimal or protected:
+            if decimal or protected or (last == '.' and _LIST_PREFIX.fullmatch(self.raw)):
                 self.pending = False
             elif ch not in self._CLOSERS and ch not in '.!?。！？':
                 self.pending = False
@@ -224,7 +235,11 @@ class CaptionSentenceBuffer:
             self.pending = True
         elif ch == '\n':
             self.pending = False
-            yield self._piece(len(self.raw), 'natural')
+            # Keep short headings with their content. This applies only
+            # after the first phrase. Never rewrite the displayed text.
+            heading = len(self.raw) <= 24 and clean_markdown(self.raw).endswith(('：', ':'))
+            if not heading and not _LIST_PREFIX.fullmatch(self.raw):
+                yield self._piece(len(self.raw), 'natural')
         if len(self.raw) >= self.soft_limit:
             boundary = 0
             # Prefer clause punctuation, then words; no new timer/lookahead.
@@ -243,6 +258,14 @@ class CaptionSentenceBuffer:
         for ch in text:
             if not self.first:
                 yield from self._later(ch)
+                continue
+            if self.legacy._pending_dot and not ch.isdigit() and _LIST_PREFIX.fullmatch(self.raw):
+                # A number alone is not the first spoken phrase. Keep the
+                # original first-phrase length bound, including across chunks.
+                self.legacy._pending_dot = False
+            if ch == '\n' and _LIST_PREFIX.fullmatch(self.raw) and len(self.raw) + 1 < self.legacy.max_chars:
+                self.raw += ch
+                self.legacy.feed(' ')
                 continue
             was_dot = self.legacy._pending_dot
             self.raw += ch

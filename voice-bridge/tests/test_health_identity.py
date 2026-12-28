@@ -116,19 +116,16 @@ def test_legacy_ambiguity_and_inactivity_rebuild_without_alert_confirmation():
     assert s._over_count == 0
 
 
-def test_protected_status_endpoint_is_private_and_readonly(monkeypatch):
+def test_protected_status_endpoint_is_private_and_readonly(device_token, monkeypatch):
     from fastapi.testclient import TestClient
     from app import main
-    from app.device_auth import install_device_auth
     s, clock, _ = store()
     monkeypatch.setattr(main, "health_store", s)
     monkeypatch.setattr(main.cfg, "health_data_stale_seconds", 60, raising=False)
-    monkeypatch.setattr(main.app.state, "device_auth", main.app.state.device_auth)
-    install_device_auth(main.app, token="fixture-status-key", mode="required")
     client = TestClient(main.app)
     url = "/api/v1/health/data/status"
     assert client.get(url).status_code == 401
-    headers = {"X-Device-Token": "fixture-status-key"}
+    headers = {"X-Device-Token": device_token}
     assert client.get(url, headers=headers).json()["state"] == "no_data"
     s.update(70, None, 1, flags=1, **source(1))
     before = dict(s.__dict__)
@@ -138,20 +135,17 @@ def test_protected_status_endpoint_is_private_and_readonly(monkeypatch):
         assert result.json() == dict(module_ready=True, hr_available=True, spo2_available=False,
                                      source_age_verified=True, state="available")
     assert dict(s.__dict__) == before
-    assert "fixture-status-key" not in result.text and BOOT not in result.text
+    assert device_token not in result.text and BOOT not in result.text
     clock[0] += 61
     assert client.get(url, headers=headers).json()["state"] == "stale"
 
 
-def test_actual_http_repost_is_idempotent_and_bad_identity_rejected(monkeypatch):
+def test_actual_http_repost_is_idempotent_and_bad_identity_rejected(device_token, monkeypatch):
     from fastapi.testclient import TestClient
     from app import main
-    from app.device_auth import install_device_auth
     s, clock, alerts = store()
     monkeypatch.setattr(main, "health_store", s)
-    monkeypatch.setattr(main.app.state, "device_auth", main.app.state.device_auth)
-    install_device_auth(main.app, token="fixture-status-key", mode="required")
-    c = TestClient(main.app); headers={"X-Device-Token": "fixture-status-key"}
+    c = TestClient(main.app); headers={"X-Device-Token": device_token}
     url="/api/v1/health/data"
     payload=dict(hr=120, spo2=90, seq=254, **source(254))
     assert c.post(url, json=payload).status_code == 401
@@ -195,11 +189,10 @@ def _accepted_state(value):
 
 @pytest.mark.parametrize("rejection", ["old_generation", "retired_boot", "capacity",
                                       "conflict", "old_index", "legacy_downgrade"])
-def test_rejected_http_identity_preserves_state_and_next_episode(monkeypatch, rejection):
+def test_rejected_http_identity_preserves_state_and_next_episode(device_token, monkeypatch, rejection):
     from contextlib import asynccontextmanager
     from fastapi.testclient import TestClient
     from app import main
-    from app.device_auth import install_device_auth
 
     s, clock, alerts = store()
     epoch = BOOT + ":2"
@@ -217,9 +210,7 @@ def test_rejected_http_identity_preserves_state_and_next_episode(monkeypatch, re
 
     monkeypatch.setattr(main.app.router, "lifespan_context", synthetic_lifespan)
     monkeypatch.setattr(main, "health_store", s)
-    monkeypatch.setattr(main.app.state, "device_auth", main.app.state.device_auth)
-    install_device_auth(main.app, token="fixture-status-key", mode="required")
-    headers = {"X-Device-Token": "fixture-status-key"}
+    headers = {"X-Device-Token": device_token}
     def frame(index, *, hr=120, spo2=90, identity=epoch):
         return dict(hr=hr, spo2=spo2, seq=index & 255, flags=3, quality=.8,
                     **source(index, epoch=identity))

@@ -11,6 +11,9 @@ from .device_auth import require_device_token
 from .audio_input import bounded_chunks, AudioInputTooLarge, AudioInputIdleTimeout
 from .pipeline import SEARCH_STARTED, SEARCH_FINISHED
 from .voice_turn import TurnError
+from .voice_watch import watch
+from .box_nodes import resolve as resolve_nodes
+from .box_actions import session_command
 from .tx_audio_quantity import stereo_output_bytes
 
 
@@ -114,18 +117,43 @@ def make_router(resolve):
                 text=await store.merged(turn,revision,seq)
                 _telemetry.info("input_ready rev=%d wait_ms=%d", revision, round((time.monotonic()-started)*1000))
                 if not store.current(turn,revision):return
-                meta=json.dumps({'session':session,'turn':number,'revision':revision,'last_segment':seq}).encode()
-                yield packet(b'M',meta)
-                async for data in svc.answer(text,turn,revision):
+                watch.emit(turn,revision,"merged",text=text,ms=round((time.monotonic()-started)*1000))
+                meta={'session':session,'turn':number,'revision':revision,'last_segment':seq}
+                parse=getattr(svc,'box_command',None)
+                request_box=parse(text) if parse else None
+                if not request_box and parse and ("同学" in text or "退" in text):
+                    # Input is already authenticated and merged. Treat only short
+                    # stand-alone wake-like ASR from the BOX as a new call.
+                    samples = turn.segments[0].samples if seq==0 else 0
+                    packet_nodes = request.headers.get("x-box-nodes","")
+                    request_box = session_command(text,samples,
+                        len(packet_nodes)==100 and packet_nodes.startswith(session))
+                if request_box:
+                    if request_box.action:
+                        meta['box_action']=request_box.action
+                    turn.box_revision=revision
+                    if getattr(request_box, "operation", "") or getattr(request_box, "metrics", 0):
+                        request_box=resolve_nodes(request_box,svc.nodes,session,svc.box_data,meta)
+                yield packet(b'M',json.dumps(meta).encode())
+                if not store.current(turn,revision):return
+                audio=(svc.answer(text,turn,revision,box=request_box) if request_box else svc.answer(text,turn,revision))
+                async for data in audio:
                     if not store.current(turn,revision):return
                     if data is SEARCH_STARTED or data is SEARCH_FINISHED:
                         yield packet(b'M', b'{"search":true}' if data is SEARCH_STARTED else b'{"search":false}')
                         continue
                     if not turn.frame_count:
+                        watch.emit(turn,revision,"first_frame",ms=round((time.monotonic()-started)*1000))
                         _telemetry.info("output_first rev=%d after_upload_ms=%d", revision, round((time.monotonic()-started)*1000))
-                    turn.expected_tx_bytes+=stereo_output_bytes(data)
+                    pcm_bytes=stereo_output_bytes(data)
+                    turn.expected_tx_bytes+=pcm_bytes
                     turn.frame_count+=1
                     yield packet(b'F',struct.pack('!I',turn.frame_count)+data)
+                    # Only completed audio sends can renew the idle deadline.
+                    if pcm_bytes and store.current(turn,revision):
+                        turn.last_pcm_at=asyncio.get_running_loop().time()
+                        if turn.first_pcm_at is None:
+                            turn.first_pcm_at=turn.last_pcm_at
                 if store.current(turn,revision):
                     turn.generated=True
                     yield packet(b'D',json.dumps({'frames':turn.frame_count}).encode())
@@ -144,16 +172,40 @@ def make_router(resolve):
                 store.output_changed()
         return StreamingResponse(body(),media_type='application/x-voice-v2')
 
+    @router.post('/api/v2/voice/local-observer')
+    async def local_observer(request:Request):
+        import re
+        h=request.headers
+        if (not request.client or request.client.host!="127.0.0.1" or h.get("host")!="127.0.0.1:8710"
+                or any(n in h for n in ("origin","forwarded","x-forwarded-for","sec-fetch-site"))):
+            raise HTTPException(403,"local only")
+        service(request)
+        viewer=h.get("x-observer-id","")
+        mode=h.get("x-observer-mode","")
+        cursor=h.get("x-observer-cursor","")
+        if not (re.fullmatch("[a-f0-9]{32}",viewer) and re.fullmatch("[0-9]{1,15}",cursor)
+                and mode in ("read","close","clear")):
+            raise HTTPException(400,"bad observer")
+        return JSONResponse(watch.poll(viewer,int(cursor),mode),headers={"Cache-Control":"no-store"})
+
     @router.get('/api/v2/voice/health')
     async def protocol_health(request:Request):
         svc=service(request)
         body=svc.health()
+        if packet_nodes := request.headers.get("x-box-nodes"):
+            svc.nodes.accept(svc.store.session,packet_nodes)
         from .discovery_runtime import runtime
         discovery=runtime(request)
         if discovery is not None:
             discovery.receipts.health(request,body.get('ready') is True)
             body.update(discovery.status())
         return body
+
+    @router.get('/api/v2/voice/nodes')
+    async def node_status(request:Request):
+        svc=service(request)
+        return JSONResponse({"nodes":svc.nodes.availability(svc.store.session)},
+                            headers={"Cache-Control":"no-store"})
 
     @router.post('/api/v2/voice/stream')
     async def stream(request:Request):
@@ -164,6 +216,8 @@ def make_router(resolve):
             session,number,revision=identity(request)
             seq=integer(request,'x-voice-segment');start=integer(request,'x-voice-sample-start')
             turn,seg,duplicate=store.reserve(session,number,seq,revision,start,commit=False)
+            if session==store.session and (packet_nodes:=request.headers.get("x-box-nodes")):
+                svc.nodes.accept(session,packet_nodes)
             digest=hashlib.sha256();count=0;end=None
             async for kind,payload in frames(request,store.limits.segment_bytes+4096):
                 if end is not None: raise TurnError('data_after_end',400)
@@ -235,6 +289,8 @@ def make_router(resolve):
                 or seg is None or not seg.complete or seg.reason!='segment_limit'
                 or seg.start!=start or seg.revision!=revision):raise TurnError('invalid_commit')
             if type(data['samples']) is not int or (data['samples'],data['sha256'])!=(seg.samples,seg.digest):raise TurnError('segment_digest',400)
+            if session==store.session and (packet_nodes:=request.headers.get("x-box-nodes")):
+                svc.nodes.accept(session,packet_nodes)
             return respond(request,svc,turn,session,number,revision,seq)
         except TurnError as exc:raise HTTPException(exc.status,exc.code) from None
         except (AudioInputTooLarge,AudioInputIdleTimeout):raise HTTPException(413,'commit_body_limit') from None

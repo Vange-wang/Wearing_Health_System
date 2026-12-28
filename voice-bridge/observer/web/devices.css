@@ -1,0 +1,38 @@
+.openNodes{margin:14px 0 -5px;color:var(--teal);font-weight:600;padding:6px 2px;font-size:14px;gap:7px}
+.openNodes svg{width:18px}
+.wearables{margin-top:6px}
+.deviceTitle,.peerTop,.linkLine,.peerMetric span,.confirmDevice>div{display:flex;align-items:center}
+.deviceTitle{justify-content:space-between;margin:0 0 14px;gap:10px}
+.deviceTitle h2{font-size:18px;white-space:nowrap}
+.deviceTitle span{font-size:14px;color:var(--muted);text-align:right}
+.deviceGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.wearable{padding:21px 24px}
+.wIcon{width:46px;height:46px;display:grid;place-items:center;border-radius:15px;color:#55706e;background:#edf3f2}
+.wIcon svg{width:28px;height:28px}
+.online .wIcon{background:#daf7ec;color:#026959}
+.peerTop{gap:12px}
+.peerTop h3{font-size:19px}
+.peerTop h3 small{font-size:12px;background:#e4f7f0;color:#026959;border-radius:5px;margin-left:10px;padding:3px 6px;vertical-align:middle}
+.linkLine{gap:4px;font-size:13px;color:var(--muted)}
+.linkLine svg{width:15px;height:15px}
+.online .linkLine{color:#03745c}
+.peerTop button{margin-left:auto;border:1px solid #09695b;background:#09695b;color:white;font-weight:600;padding:8px 21px}
+.online .peerTop button{color:#943d35;background:white;border-color:#ebcec9}
+.peerTop button:hover:enabled{background:#064f45}
+.online .peerTop button:hover:enabled{background:#fff2ef}
+.peerTop button:disabled{cursor:default;background:#f2f5f4;color:#59746f;border-color:var(--line)}
+.sample{display:grid;grid-template-columns:1.22fr 1fr 1fr;margin:18px 0 12px;border-block:1px solid #e4efec;padding:15px 0}
+.peerMetric+.peerMetric{border-left:1px solid #e4efec;padding-left:clamp(10px,2vw,32px)}
+.peerMetric span{font-size:14px;color:#4b6463;gap:5px}
+.peerMetric svg{height:18px;width:18px}
+.heart svg{color:#d15762}.oxygen svg{color:#277aba}.battery svg{color:#148267}
+.peerMetric b{font-size:clamp(24px,2.3vw,34px);line-height:1.4;letter-spacing:-.03em}
+.readingAge{font-size:13px;color:#58706c}
+.confirmDevice{border:none;border-radius:18px;max-width:min(390px,92%);padding:26px;color:#142a2a}
+.confirmDevice::backdrop{background:#052b2c75}
+.confirmDevice p{margin:14px 0 22px}
+.confirmDevice>div{justify-content:flex-end;gap:12px}
+.confirmDevice button:last-child{background:#a73930;color:white}
+@media(max-width:1000px){.deviceGrid{grid-template-columns:1fr}.peerMetric b{font-size:29px}}
+@media(max-width:520px){.wearable{padding:16px}.deviceGrid{gap:12px}.peerTop{gap:8px}.peerMetric b{font-size:24px}.peerMetric small{font-size:11px}.peerTop button{padding:8px 14px}.sample{margin:13px 0 10px;padding:10px 0}.openNodes{font-size:13px}.peerMetric+.peerMetric{padding-left:10px}.peerTop h3 small{margin-left:6px}}
+@media(max-width:365px){header h1{font-size:19px}.primary{font-size:13px;padding:9px}.wearable{padding:12px}.peerTop h3{font-size:16px}.peerTop button{padding:7px 10px}.openNodes{gap:3px;font-size:12px}.peerMetric+.peerMetric{padding-left:7px}.peerMetric b{font-size:21px}.peerMetric span{white-space:nowrap}}
